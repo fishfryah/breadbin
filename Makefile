@@ -10,7 +10,7 @@ ROOTSRC := $(shell find rootfs -type f)
 
 .PHONY: all clean test test-host test-ntsc test-openroms webdemo video run run-fast run-reu run-d81 run-tty
 .SECONDARY:
-#all: $(BUILD)/breadbin.d64 $(BUILD)/breadbin.d81
+all: $(BUILD)/breadbin.d64 $(BUILD)/breadbin.d81
 all: $(BUILD)/breadbin.d81
 
 $(BUILD)/k/%.o: src/kernel/%.s src/kernel/k.inc include/breadbin.inc include/version.inc
@@ -39,10 +39,10 @@ $(BUILD)/root/bin/%: $(BUILD)/p/%.o $(LIBOBJ) src/prog.cfg tools/cx.py
 	ld65 -C src/prog.cfg -S 256 -o $(BUILD)/p/$*.1 $< $(LIBOBJ)
 	python3 tools/cx.py $(BUILD)/p/$*.0 $(BUILD)/p/$*.1 $(BUILD)/p/$*.lbl $@
 
-#$(BUILD)/breadbin.d64: $(BUILD)/breadbin.prg $(CX) $(ROOTSRC) tools/mkimage.py
-#	@mkdir -p $(BUILD)/root
-#	cp -R rootfs/. $(BUILD)/root/
-#	python3 tools/mkimage.py build $@ --boot $(BUILD)/breadbin.prg --root $(BUILD)/root --dev console:1 --dev null:0 --dev ttyS0:2 --dev tty:3
+$(BUILD)/breadbin.d64: $(BUILD)/breadbin.prg $(CX) $(ROOTSRC) tools/mkimage.py
+	@mkdir -p $(BUILD)/root
+	cp -R rootfs/. $(BUILD)/root/
+	python3 tools/mkimage.py build $@ --boot $(BUILD)/breadbin.prg --root $(BUILD)/root --dev console:1 --dev null:0 --dev ttyS0:2 --dev tty:3
 
 # the same system on a 1581 disk (3200 blocks; e.g. for an Ultimate)
 $(BUILD)/breadbin.d81: $(BUILD)/breadbin.d64
@@ -124,5 +124,10 @@ run-tty: all
 run-d81: $(BUILD)/breadbin.d81
 	x64sc -drive8type 1581 -autostart $(BUILD)/breadbin.d81
 
+# LOCAL
+run-forth: $(BUILD)/breadbin.d81
+	x64sc -drive8type 1581 -autostart $(BUILD)/breadbin.d81 -reu -reusize 512 
+
 clean:
 	rm -rf $(BUILD)
+

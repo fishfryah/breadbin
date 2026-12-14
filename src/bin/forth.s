@@ -1,5 +1,5 @@
 ; forth.s
-; Breadbin Forth – dictionary + colon definitions
+; Breadbin Forth – Base
 
 .include "../../include/breadbin.inc"
 
