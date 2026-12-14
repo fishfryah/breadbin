@@ -1276,33 +1276,6 @@ paren_comment:
         sta in_comment
 @done:  rts
 
-;backslash_comment:
-;        ldy tibptr
-;@loop:
-;        lda tib,y
-;        beq @done
-;        iny
-;        jmp @loop
-;@done:
-;        sty tibptr
-;        rts
-;
-;paren_comment:
-;        lda #1
-;        sta in_comment
-;@loop:
-;        ldy tibptr
-;        lda tib,y
-;        beq @done               ; end of line, stay in_comment=1
-;        inc tibptr
-;        cmp #')'
-;        beq @closed
-;        jmp @loop
-;@closed:
-;        lda #0
-;        sta in_comment
-;@done:  rts
-
 do_comp:
         lda #<do_runtime
         ldx #>do_runtime
