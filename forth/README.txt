@@ -7,7 +7,9 @@ breadbin
 	src/bin/forth.s
 	rootfs/bin/forth
 	rootfs/home/user/forth/*
+	added to Makefile run-forth, run-tforth
 
 
 # update forth.html from forth.md
 pandoc -s forth.md -o forth.html
+
