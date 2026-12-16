@@ -126,7 +126,9 @@ run-d81: $(BUILD)/breadbin.d81
 
 # LOCAL
 run-forth: $(BUILD)/breadbin.d81
-	x64sc -drive8type 1581 -autostart $(BUILD)/breadbin.d81 -reu -reusize 512 
+	#x64sc -drive8type 1581 -autostart $(BUILD)/breadbin.d81 -reu -reusize 512 
+	x64sc -drive8type 1581 -autostart $(BUILD)/breadbin.d81 -reu -reusize 512 \
+		-acia1 -acia1base 0xde00 -acia1irq 1 -acia1mode 1 -myaciadev 0 -rsdev1 127.0.0.1:25232 -rsdev1baud 9600
 
 clean:
 	rm -rf $(BUILD)
