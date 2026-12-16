@@ -235,14 +235,75 @@ cr ." system "
 clock swap drop 0= 0 check
 1 sleep
 
+cr ." extras "
+5 1+ 6 check
+5 1- 4 check
+0 1- -1 check
+65535 1+ 0 check
+5 2* 10 check
+-5 2* -10 check
+10 2/ 5 check
+-10 2/ -5 check
+-1 2/ -1 check
+7 2/ 3 check
+-7 abs 7 check
+7 abs 7 check
+-32768 abs -32768 check
+3 5 min 3 check
+5 3 min 3 check
+-3 2 min -3 check
+3 5 max 5 check
+5 3 max 5 check
+-3 2 max 2 check
+1 2 u< -1 check
+2 1 u< 0 check
+1 1 u< 0 check
+-1 1 u< 0 check
+1 -1 u< -1 check
+-1 0< -1 check
+0 0< 0 check
+5 0< 0 check
+5 0> -1 check
+0 0> 0 check
+-5 0> 0 check
+0 ?dup 0 check
+7 ?dup 7 check 7 check
+depth 1 check
+1 2 3 depth 4 check drop drop drop
+: ex1 1 exit 2 ;
+ex1 1 check
+: jt 0 3 0 do 2 0 do j 10 * i + + loop loop ;
+jt 63 check
+: ul 0 5 0 do i 3 = if unloop exit then i + loop ;
+ul 3 check
+
+cr ." text "
+char A 65 check
+char z 122 check
+: ch1 [char] B [char] C ;
+ch1 67 check 66 check
+bl 32 check
+pad pad = -1 check
+here 49 c, 50 c, 51 c, 3 number? -1 check 123 check
+here 45 c, 52 c, 50 c, 3 number? -1 check -42 check
+here 48 c, 1 number? -1 check 0 check
+here 54 c, 53 c, 53 c, 51 c, 53 c, 5 number? -1 check -1 check
+here 97 c, 1 number? 0 check drop
+here 45 c, 1 number? 0 check drop
+here 0 number? 0 check drop
+: digits 8 0 do 49 c, loop ;
+here digits 8 number? 0 check drop
+
 cr ." output "
 65 emit 66 emit 67 emit space 1 . 2 . cr
 ." quoted text" cr
+1 2 3 .s cr drop drop drop
+here 72 c, 105 c, 2 type cr
 
 12345 check
 
 : report
   cr passes @ . ." passed, " fails @ . ." failed" cr
-  fails @ 0= passes @ 172 = and
+  fails @ 0= passes @ 228 = and
   if ." ALL TESTS PASSED" else ." SOME TESTS FAILED" then cr ;
 report

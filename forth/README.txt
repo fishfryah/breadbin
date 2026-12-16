@@ -9,3 +9,5 @@ breadbin
 	rootfs/home/user/forth/*
 
 
+# update forth.html from forth.md
+pandoc -s forth.md -o forth.html

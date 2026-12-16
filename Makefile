@@ -126,7 +126,10 @@ run-d81: $(BUILD)/breadbin.d81
 
 # LOCAL
 run-forth: $(BUILD)/breadbin.d81
-	#x64sc -drive8type 1581 -autostart $(BUILD)/breadbin.d81 -reu -reusize 512 
+	x64sc -drive8type 1581 -autostart $(BUILD)/breadbin.d81 -reu -reusize 512 
+# with an emulated SwiftLink: VICE connects its serial line to 127.0.0.1:25232,
+# so start a listener first: socat -,raw,echo=0 tcp-listen:25232
+run-tforth: $(BUILD)/breadbin.d81
 	x64sc -drive8type 1581 -autostart $(BUILD)/breadbin.d81 -reu -reusize 512 \
 		-acia1 -acia1base 0xde00 -acia1irq 1 -acia1mode 1 -myaciadev 0 -rsdev1 127.0.0.1:25232 -rsdev1baud 9600
 

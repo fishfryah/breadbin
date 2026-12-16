@@ -61,6 +61,11 @@ Stack effects are written `( before -- after )`, with the top of stack on the ri
 | `u/mod` | `( u1 u2 -- urem uquot )` | Unsigned division. |
 | `um/mod` | `( ud-lo ud-hi u -- urem uquot )` | Unsigned 32-bit by 16-bit division. The quotient must fit in 16 bits. |
 | `negate` | `( n -- -n )` | Two's complement. |
+| `abs` | `( n -- \|n\| )` | Absolute value. `-32768 abs` stays `-32768`. |
+| `1+` `1-` | `( n -- n±1 )` | Add or subtract one. |
+| `2*` | `( n -- 2n )` | Shift left one bit. Same word as `cells`. |
+| `2/` | `( n -- n/2 )` | Arithmetic shift right: the sign is kept. |
+| `min` `max` | `( a b -- x )` | Smaller or larger of two **signed** values. |
 
 Division by zero in any of these words is an error (`division by zero`).
 
@@ -73,6 +78,8 @@ Division by zero in any of these words is an error (`division by zero`).
 | `=` `<>` | `( a b -- flag )` | Equal, not equal. |
 | `<` `>` | `( a b -- flag )` | Signed comparison. |
 | `0=` | `( x -- flag )` | True if zero. |
+| `0<` `0>` | `( n -- flag )` | True if negative, or if positive (non-zero and not negative). |
+| `u<` | `( a b -- flag )` | Unsigned less-than. |
 
 ### Stack
 
@@ -86,6 +93,8 @@ Division by zero in any of these words is an error (`division by zero`).
 | `nip` | `( a b -- b )` |
 | `tuck` | `( a b -- b a b )` |
 | `2dup` | `( a b -- a b a b )` |
+| `?dup` | `( x -- x x \| 0 )`, duplicates only if non-zero |
+| `depth` | `( -- n )`, the number of cells on the stack |
 
 ### Return stack
 
@@ -94,6 +103,8 @@ Division by zero in any of these words is an error (`division by zero`).
 | `>r` | `( x -- ) ( R: -- x )` | Move a cell to the return stack. |
 | `r>` | `( -- x ) ( R: x -- )` | Move a cell back. |
 | `r@` | `( -- x ) ( R: x -- x )` | Copy the top of the return stack. Same word as `i`. |
+| `j` | `( -- n )` | Index of the next outer `do` loop, from inside an inner loop. |
+| `unloop` | `( -- )` | Discard the current loop's parameters. Required before `exit` inside a loop. |
 
 Use these in pairs within one definition. A definition's return address and any
 `do` loop parameters live on the same stack.
@@ -138,12 +149,58 @@ These raise `dictionary full` if the result would leave the dictionary.
 | `emit` | `( char -- )` | Print one character. |
 | `space` | `( -- )` | Print a space. |
 | `cr` | `( -- )` | Print a newline. |
+| `.s` | `( -- )` | Print every cell on the stack, bottom first, without changing it. |
+| `words` | `( -- )` | List the visible words, newest first, then a newline. |
 | `."` | `( -- )` | Print the text up to the closing `"`. Works inside a definition and at the prompt. |
 | `clock` | `( -- lo hi )` | Seconds since the epoch as a 32-bit value, low cell first, high cell on top. |
 | `sleep` | `( ticks -- )` | Sleep for *ticks*, in the units of the Breadbin `SYS_SLEEP` call. |
 
 Within `."`, whitespace directly after `."` is skipped, so the text cannot start
 with a space. The string must end on the same line (`missing "` otherwise).
+
+### Interactive input and text
+
+These words read from **standard input** (the keyboard, or a redirected file). They
+work whether `forth` is reading its program from a file or from the terminal, so a
+program loaded from a file can ask the user questions.
+
+| Word | Stack effect | Description |
+|---|---|---|
+| `key` | `( -- char )` | Next character from standard input. Returns **-1** at end of input. |
+| `accept` | `( addr n1 -- n2 )` | Read one line into *addr*, keeping at most *n1* characters. Returns the number kept, **excluding** the end-of-line character. Extra characters on the line are discarded. Returns **-1** at end of input. |
+| `type` | `( addr u -- )` | Print *u* characters starting at *addr*. |
+| `pad` | `( -- addr )` | Address of a 128-byte scratch buffer, for use with `accept`. |
+| `bl` | `( -- 32 )` | The space character. |
+| `char` | `( "c" -- c )` | Character code of the first letter of the next word. Use outside definitions. |
+| `[char]` | `( "c" -- )` | Inside a definition, compile the character code of the next word as a literal. |
+| `number?` | `( addr u -- n flag )` | Convert *u* characters at *addr* to a number. *flag* is -1 and *n* is the value on success. On failure *flag* is 0 and *n* is 0. Accepts decimal digits with an optional leading `-`, up to 7 characters. |
+
+`key` returns characters as the console delivers them, so a line ends with 10
+(newline). On a normal terminal a line must be finished with Enter before `key`
+sees it. `accept` and `key` share one buffer, so they can be mixed freely: `key`
+takes the next character of the line `accept` has not consumed.
+
+A prompt-and-answer example:
+
+```
+: ask-number ( -- n )
+  ." Number? "
+  pad 20 accept          \ ( count )
+  pad swap number?       \ ( n flag )
+  0= if drop 0 then ;    \ not a number: use 0
+
+: yes? ( -- flag )
+  ." Continue (y/n)? "
+  pad 10 accept 0>          \ did the user type anything?
+  if pad c@ [char] y = else 0 then ;
+```
+
+`accept` takes the whole line, so nothing is left waiting. With `key`, the rest of
+the line, including its newline, is still pending after the first character, and
+the next `key` returns it (10). Use `accept` for questions, and `key` when you
+want to process a line character by character.
+
+To run a program unattended, redirect the input: `forth prog.fs < answers.txt`.
 
 ## DEFINING WORDS
 
@@ -208,6 +265,8 @@ These words are **compile-only**: using one outside a definition gives
 | `limit start do ... loop` | Count *start* up by 1. Stops when the index reaches *limit*, so the body always runs at least once and `5 5 do` loops 65536 times. |
 | `limit start do ... n +loop` | Add *n* each pass. Stops when the index crosses the boundary between *limit*−1 and *limit*. *n* may be negative. |
 | `i` | The innermost `do` loop index. Valid only inside the loop's own definition. |
+| `j` | The next outer loop's index, inside a nested `do` loop. |
+| `exit` | Leave the current definition at once. Inside a `do` loop, write `unloop exit`. |
 | `recurse` | Call the definition being compiled. |
 
 `;` checks that every control structure was closed. A definition with a stray
@@ -235,6 +294,7 @@ An unknown word is reported as `?word`.
 | `unbalanced control structure` | `;` was reached with an unfinished `if`, `begin` or `do`. |
 | `control structure mismatch` | A closing word had nothing to close. |
 | `dictionary full` | No room left to compile, `,` or `allot`. |
+| `unfinished definition` | Input ended while a definition was still open. The half-built word is discarded. |
 | `name expected` | `:`, `variable` or `constant` was not followed by a name. |
 | `missing "` | A `."` string had no closing quote on its line. |
 | `null cfa` | Internal error: a word with no code was executed. |
@@ -252,6 +312,8 @@ errors, usually `compile only` or `?word`, until the definition's `;`.
 | Return stack | 256 bytes, which is 128 cells. A call uses one cell, a `do` loop two, and `>r` one. |
 | Input line | 254 characters. |
 | Word name | 31 characters. |
+| Console line (`key`, `accept`) | 254 characters read at a time. |
+| `pad` | 128 bytes. |
 
 The data stack is checked before every primitive runs. This costs about a quarter
 of the speed of a tight loop. Assemble with `STACK_CHECK = 0` to remove the check.
@@ -300,12 +362,11 @@ forth program.fs
 * `/mod` is floored.
 * A definition is hidden until `;`, so it must use `recurse` to call itself.
 * Numbers are decimal only. There is no `base`, `hex` or `decimal`.
-* Not provided: `create`, `does>`, `execute`, `'`, `exit`, `leave`, `j`, `?do`,
-  `again`, `abs`, `min`, `max`, `1+`, `1-`, `2*`, `2/`, `u<`, `0<`, `0>`, `?dup`,
-  `.s`, `words`, `bye`, `key`, `type`.
+* Not provided: `create`, `does>`, `execute`, `'`, `leave`, `?do`, `again`,
+  `bye`, `key?` (a key-pressed test), single-keypress input without Enter.
 * An error discards the rest of the line, not the whole input, and a file load
   continues after an error.
-* A definition still open at the end of a file is dropped without a message.
+* A definition still open at the end of a file is reported (`unfinished definition`) and discarded.
 
 ## EXIT STATUS
 

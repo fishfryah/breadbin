@@ -1,5 +1,5 @@
 ; forth.s
-; Breadbin Forth – Base
+; Breadbin Forth – dictionary + colon definitions
 
 .include "../../include/breadbin.inc"
 
@@ -28,6 +28,7 @@ here    = $25                   ; dictionary pointer lives in zero page (uses $2
 F_IMM      = $80                ; immediate
 F_HIDDEN   = $40                ; smudged: invisible to find until ';'
 F_COMPONLY = $20                ; compile-only (error if used in interpret state)
+F_LENMASK  = $1F                ; name length bits
 F_CMPMASK  = $5F                ; mask for length compare (keeps HIDDEN so hidden never matches)
 
 ; CFA field values with high byte $FF select a special word kind
@@ -118,6 +119,20 @@ cur_body:       .res 2          ; body address of the definition being compiled
 rem_hi:         .res 1          ; scratch: remainder high byte
 sd_flags:       .res 1          ; scratch: signs for signed division
 mv_cnt:         .res 2          ; scratch: byte count for fill/move
+s_ptr:          .res 2          ; scratch: .s cell pointer
+w_ptr:          .res 2          ; scratch: words entry pointer
+w_len:          .res 1
+w_idx:          .res 1
+kbuf:           .res 255        ; console line buffer for key / accept
+kbuf_len:       .res 1
+kbuf_pos:       .res 1
+acc_ptr:        .res 2          ; accept: destination pointer
+acc_max:        .res 2          ;         capacity
+acc_cnt:        .res 2          ;         characters stored
+ty_ptr:         .res 2          ; type: source pointer
+ty_cnt:         .res 2          ;       remaining count
+padbuf:         .res 128        ; the scratch area returned by pad
+numbuf:         .res 9          ; number? works on a NUL-terminated copy
 clock_buf:      .res 4
 dictionary:     .res DICT_SIZE
 dstack:         .res DSTACK_SIZE
@@ -195,6 +210,8 @@ forth_init:
         sta fbuf_ptr
         sta in_comment
         sta line_trunc
+        sta kbuf_len
+        sta kbuf_pos
         lda #<dictionary
         sta here
         sta saved_here
@@ -297,6 +314,35 @@ forth_init:
         REGW "clock", clock_prim
         REGW "sleep", sleep_prim
 
+        ; More standard words
+        REGW "1+",     oneplus
+        REGW "1-",     oneminus
+        REGW "2*",     cells_prim
+        REGW "2/",     twoslash
+        REGW "abs",    abs_prim
+        REGW "min",    min_prim
+        REGW "max",    max_prim
+        REGW "u<",     uless_prim
+        REGW "0<",     zlt_prim
+        REGW "0>",     zgt_prim
+        REGW "?dup",   qdup
+        REGW "depth",  depth_prim
+        REGW ".s",     dots_prim
+        REGW "words",  words_prim
+        REGW "exit",   exit
+        REGW "j",      j_prim
+        REGW "unloop", unloop_prim
+
+        ; Interactive input
+        REGW "key",      key_prim
+        REGW "accept",   accept_prim
+        REGW "type",     type_prim
+        REGW "pad",      pad_prim
+        REGW "bl",       bl_prim
+        REGW "char",     char_prim
+        REGW_CIMM "[char]", bchar_comp
+        REGW "number?",  numq_prim
+
         rts
 
 ; ------------------------------------------------------------
@@ -324,6 +370,13 @@ quit:
         jmp @loop
 
 @eof:
+        lda state               ; input ended inside a definition?
+        beq @noopen
+        lda #<msg_unfinished
+        ldx #>msg_unfinished
+        jsr print
+        jsr abort_compile       ; discard the half-built word
+@noopen:
         lda in_fd
         beq @exit
         jsr SYS_CLOSE
@@ -1275,6 +1328,33 @@ paren_comment:
         lda #0
         sta in_comment
 @done:  rts
+
+;backslash_comment:
+;        ldy tibptr
+;@loop:
+;        lda tib,y
+;        beq @done
+;        iny
+;        jmp @loop
+;@done:
+;        sty tibptr
+;        rts
+;
+;paren_comment:
+;        lda #1
+;        sta in_comment
+;@loop:
+;        ldy tibptr
+;        lda tib,y
+;        beq @done               ; end of line, stay in_comment=1
+;        inc tibptr
+;        cmp #')'
+;        beq @closed
+;        jmp @loop
+;@closed:
+;        lda #0
+;        sta in_comment
+;@done:  rts
 
 do_comp:
         lda #<do_runtime
@@ -3201,6 +3281,541 @@ allot_prim:                     ; allot ( n -- )  move 'here' by n (may be negat
         jmp throw
 
 ; ------------------------------------------------------------
+; More standard words
+; ------------------------------------------------------------
+
+oneplus:                        ; 1+ ( n -- n+1 )
+        ldy #0
+        clc
+        lda (DSP),y
+        adc #1
+        sta (DSP),y
+        iny
+        lda (DSP),y
+        adc #0
+        sta (DSP),y
+        rts
+
+oneminus:                       ; 1- ( n -- n-1 )
+        ldy #0
+        sec
+        lda (DSP),y
+        sbc #1
+        sta (DSP),y
+        iny
+        lda (DSP),y
+        sbc #0
+        sta (DSP),y
+        rts
+
+twoslash:                       ; 2/ ( n -- n/2 )  arithmetic shift, keeps the sign
+        ldy #1
+        lda (DSP),y
+        cmp #$80                ; carry = sign bit
+        ror a
+        sta (DSP),y
+        dey
+        lda (DSP),y
+        ror a
+        sta (DSP),y
+        rts
+
+abs_prim:                       ; abs ( n -- |n| )
+        ldy #1
+        lda (DSP),y
+        bpl @ret
+        jmp negate
+@ret:   rts
+
+min_prim:                       ; min ( a b -- smaller )  signed
+        jsr need2
+        jsr twodup
+        jsr lt_prim             ; ( a b a<b )
+        ldy #0
+        lda (DSP),y
+        pha
+        jsr drop
+        pla
+        beq @b
+        jmp drop                ; a<b: keep a
+@b:     jmp nip                 ; else keep b
+
+max_prim:                       ; max ( a b -- larger )  signed
+        jsr need2
+        jsr twodup
+        jsr gt_prim             ; ( a b a>b )
+        ldy #0
+        lda (DSP),y
+        pha
+        jsr drop
+        pla
+        beq @b
+        jmp drop                ; a>b: keep a
+@b:     jmp nip
+
+uless_prim:                     ; u< ( a b -- flag )  unsigned
+        jsr need2
+        ldy #2
+        lda (DSP),y
+        ldy #0
+        sec
+        sbc (DSP),y
+        ldy #3
+        lda (DSP),y
+        ldy #1
+        sbc (DSP),y
+        lda #0
+        bcs @st
+        lda #$FF
+@st:    pha
+        jsr drop
+        pla
+        ldy #0
+        sta (DSP),y
+        iny
+        sta (DSP),y
+        rts
+
+zlt_prim:                       ; 0< ( n -- flag )
+        ldy #1
+        lda (DSP),y
+        asl a                   ; carry = sign bit
+        lda #0
+        bcc @st
+        lda #$FF
+@st:    ldy #0
+        sta (DSP),y
+        iny
+        sta (DSP),y
+        rts
+
+zgt_prim:                       ; 0> ( n -- flag )
+        ldy #1
+        lda (DSP),y
+        bmi @false
+        dey
+        ora (DSP),y
+        beq @false
+        lda #$FF
+        bne @st
+@false: lda #0
+@st:    ldy #0
+        sta (DSP),y
+        iny
+        sta (DSP),y
+        rts
+
+qdup:                           ; ?dup ( x -- x x | 0 )
+        ldy #0
+        lda (DSP),y
+        iny
+        ora (DSP),y
+        beq @ret
+        jmp dup
+@ret:   rts
+
+depth_prim:                     ; depth ( -- n )
+        sec
+        lda #<(dstack+DSTACK_SIZE)
+        sbc DSP
+        sta TMP0
+        lda #>(dstack+DSTACK_SIZE)
+        sbc DSP+1
+        lsr a
+        sta TMP1
+        ror TMP0
+        jmp push_cell
+
+j_prim:                         ; j ( -- n )  index of the next outer do loop
+        ldy #4
+        lda (RSP),y
+        sta TMP0
+        iny
+        lda (RSP),y
+        sta TMP1
+        jmp push_cell
+
+unloop_prim:                    ; unloop  discard the loop parameters (before exit)
+        jsr rpop_tmp
+        jmp rpop_tmp
+
+dots_prim:                      ; .s  print the stack, bottom first, without changing it
+        lda #<(dstack+DSTACK_SIZE-2)
+        sta s_ptr
+        lda #>(dstack+DSTACK_SIZE-2)
+        sta s_ptr+1
+@loop:
+        sec
+        lda s_ptr
+        sbc DSP
+        lda s_ptr+1
+        sbc DSP+1
+        bcc @done               ; passed the top of stack
+        lda s_ptr
+        sta TMP0
+        lda s_ptr+1
+        sta TMP1
+        ldy #1
+        lda (TMP0),y
+        tax
+        dey
+        lda (TMP0),y
+        jsr SYS_PRINTDEC
+        lda #' '
+        jsr SYS_PUTC
+        sec
+        lda s_ptr
+        sbc #2
+        sta s_ptr
+        lda s_ptr+1
+        sbc #0
+        sta s_ptr+1
+        jmp @loop
+@done:  rts
+
+words_prim:                     ; words  list the visible dictionary, newest first
+        lda latest
+        sta w_ptr
+        lda latest+1
+        sta w_ptr+1
+@entry:
+        lda w_ptr
+        ora w_ptr+1
+        beq @done
+        lda w_ptr
+        sta TMP0
+        lda w_ptr+1
+        sta TMP1
+        ldy #2
+        lda (TMP0),y
+        and #F_HIDDEN
+        bne @link
+        lda (TMP0),y
+        and #F_LENMASK
+        sta w_len
+        lda #0
+        sta w_idx
+@char:
+        lda w_idx
+        cmp w_len
+        beq @sp
+        clc
+        adc #3
+        tay
+        lda w_ptr
+        sta TMP0
+        lda w_ptr+1
+        sta TMP1
+        lda (TMP0),y
+        jsr SYS_PUTC
+        inc w_idx
+        jmp @char
+@sp:
+        lda #' '
+        jsr SYS_PUTC
+@link:
+        lda w_ptr
+        sta TMP0
+        lda w_ptr+1
+        sta TMP1
+        ldy #0
+        lda (TMP0),y
+        pha
+        iny
+        lda (TMP0),y
+        sta w_ptr+1
+        pla
+        sta w_ptr
+        jmp @entry
+@done:
+        jmp cr
+
+; ------------------------------------------------------------
+; Interactive input and text
+; ------------------------------------------------------------
+
+; kb_get: next character from the console (fd 0).  The console is read a
+; line at a time (or a key at a time in raw mode) into kbuf, so key and accept
+; behave the same either way.  Returns A = char with carry clear, or carry
+; set at end of input.
+kb_get:
+        lda kbuf_pos
+        cmp kbuf_len
+        bcc @have
+        lda #<kbuf
+        sta r0
+        lda #>kbuf
+        sta r0+1
+        lda #254
+        sta r1
+        lda #0
+        sta r1+1
+        lda #0                  ; fd 0: standard input
+        jsr SYS_READ
+        bcs @eof
+        lda r1
+        ora r1+1
+        beq @eof
+        lda r1
+        sta kbuf_len
+        lda #0
+        sta kbuf_pos
+@have:
+        ldy kbuf_pos
+        lda kbuf,y
+        inc kbuf_pos
+        clc
+        rts
+@eof:
+        sec
+        rts
+
+key_prim:                       ; key ( -- char )   -1 at end of input
+        jsr kb_get
+        bcs @eof
+        sta TMP0
+        lda #0
+        sta TMP1
+        jmp push_cell
+@eof:
+        lda #$FF
+        sta TMP0
+        sta TMP1
+        jmp push_cell
+
+accept_prim:                    ; accept ( addr n1 -- n2 )  read a line, n2 chars kept
+        jsr need2
+        ldy #0
+        lda (DSP),y
+        sta acc_max
+        iny
+        lda (DSP),y
+        sta acc_max+1
+        iny
+        lda (DSP),y
+        sta acc_ptr
+        iny
+        lda (DSP),y
+        sta acc_ptr+1
+        lda #0
+        sta acc_cnt
+        sta acc_cnt+1
+@loop:
+        jsr kb_get
+        bcs @eof
+        cmp #10
+        beq @done
+        cmp #13
+        beq @cr
+        pha
+        lda acc_cnt             ; room left?  (extra characters are discarded)
+        cmp acc_max
+        lda acc_cnt+1
+        sbc acc_max+1
+        bcs @skip
+        lda acc_ptr
+        sta TMP0
+        lda acc_ptr+1
+        sta TMP1
+        ldy #0
+        pla
+        sta (TMP0),y
+        inc acc_ptr
+        bne @p
+        inc acc_ptr+1
+@p:     inc acc_cnt
+        bne @loop
+        inc acc_cnt+1
+        jmp @loop
+@skip:
+        pla
+        jmp @loop
+@cr:                            ; CR, or CR LF: swallow the LF
+        lda kbuf_pos
+        cmp kbuf_len
+        bcs @done
+        ldy kbuf_pos
+        lda kbuf,y
+        cmp #10
+        bne @done
+        inc kbuf_pos
+@done:
+        jsr drop
+        ldy #0
+        lda acc_cnt
+        sta (DSP),y
+        iny
+        lda acc_cnt+1
+        sta (DSP),y
+        rts
+@eof:                           ; end of input: -1 if nothing was read, else the partial line
+        lda acc_cnt
+        ora acc_cnt+1
+        bne @done
+        jsr drop
+        ldy #0
+        lda #$FF
+        sta (DSP),y
+        iny
+        sta (DSP),y
+        rts
+
+type_prim:                      ; type ( addr u -- )
+        jsr need2
+        ldy #0
+        lda (DSP),y
+        sta ty_cnt
+        iny
+        lda (DSP),y
+        sta ty_cnt+1
+        iny
+        lda (DSP),y
+        sta ty_ptr
+        iny
+        lda (DSP),y
+        sta ty_ptr+1
+        lda #4
+        jsr drop_bytes
+@loop:
+        lda ty_cnt
+        ora ty_cnt+1
+        beq @done
+        lda ty_ptr
+        sta TMP0
+        lda ty_ptr+1
+        sta TMP1
+        ldy #0
+        lda (TMP0),y
+        jsr SYS_PUTC
+        inc ty_ptr
+        bne @a
+        inc ty_ptr+1
+@a:     lda ty_cnt
+        bne @b
+        dec ty_cnt+1
+@b:     dec ty_cnt
+        jmp @loop
+@done:  rts
+
+pad_prim:                       ; pad ( -- addr )  128 bytes of scratch space
+        lda #<padbuf
+        sta TMP0
+        lda #>padbuf
+        sta TMP1
+        jmp push_cell
+
+bl_prim:                        ; bl ( -- 32 )
+        lda #32
+        sta TMP0
+        lda #0
+        sta TMP1
+        jmp push_cell
+
+char_prim:                      ; char ( "c" -- c )  first character of the next word
+        jsr word
+        bcs @noname
+        lda wordbuf
+        sta TMP0
+        lda #0
+        sta TMP1
+        jmp push_cell
+@noname:
+        lda #<msg_noname
+        ldx #>msg_noname
+        jmp throw
+
+bchar_comp:                     ; [char] c   compile the character as a literal
+        jsr word
+        bcs @noname
+        lda #<lit
+        ldx #>lit
+        jsr comma_cfa
+        lda wordbuf
+        ldx #0
+        jmp comma_cfa
+@noname:
+        lda #<msg_noname
+        ldx #>msg_noname
+        jmp throw
+
+numq_prim:                      ; number? ( addr u -- n flag )  decimal, optional leading -
+        jsr need2
+        ldy #0
+        lda (DSP),y
+        sta TMP2
+        iny
+        lda (DSP),y
+        sta TMP3
+        iny
+        lda (DSP),y
+        sta TMP0
+        iny
+        lda (DSP),y
+        sta TMP1
+        lda TMP3
+        bne @bad
+        lda TMP2
+        beq @bad
+        cmp #8                  ; at most 7 characters
+        bcs @bad
+        ldy #0
+@cp:    cpy TMP2
+        beq @term
+        lda (TMP0),y
+        sta numbuf,y
+        iny
+        bne @cp
+@term:  lda #0
+        sta numbuf,y
+        lda numbuf
+        cmp #'-'
+        bne @plain
+        lda TMP2
+        cmp #2
+        bcc @plain              ; a lone "-" is not a number
+        lda #<(numbuf+1)
+        ldx #>(numbuf+1)
+        jsr parse_dec
+        bcs @bad
+        sta TMP0
+        stx TMP1
+        sec
+        lda #0
+        sbc TMP0
+        sta TMP0
+        lda #0
+        sbc TMP1
+        sta TMP1
+        jmp @good
+@plain:
+        lda #<numbuf
+        ldx #>numbuf
+        jsr parse_dec
+        bcs @bad
+        sta TMP0
+        stx TMP1
+@good:
+        ldy #2
+        lda TMP0
+        sta (DSP),y
+        iny
+        lda TMP1
+        sta (DSP),y
+        lda #$FF
+        bne @flag
+@bad:
+        ldy #2
+        lda #0
+        sta (DSP),y
+        iny
+        sta (DSP),y
+@flag:  ldy #0
+        sta (DSP),y
+        iny
+        sta (DSP),y
+        rts
+
+; ------------------------------------------------------------
 ; RODATA
 ; ------------------------------------------------------------
 
@@ -3222,5 +3837,6 @@ msg_unbalanced: .byte "unbalanced control structure", 10, 0
 msg_ctl:        .byte "control structure mismatch", 10, 0
 msg_divzero:    .byte "division by zero", 10, 0
 msg_noname:     .byte "name expected", 10, 0
+msg_unfinished: .byte "unfinished definition", 10, 0
 
 str_dotq:       .byte $2E, $22      ; ."
