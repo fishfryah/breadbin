@@ -6,6 +6,7 @@
 
 - [Usage](#usage)
 - [Internet access with wifitcpser](#internet-access-with-wifitcpser)
+- [Through a proxy](#through-a-proxy)
 - [Browsing the old web with TimeBackProxy](#browsing-the-old-web-with-timebackproxy)
 - [What a page looks like](#what-a-page-looks-like)
 - [Search boxes](#search-boxes)
@@ -16,7 +17,7 @@
 ## Usage
 
 ```
-lmb [http[s]://]<address>[/page]
+lmb [-p] [http[s]://]<address>[/page]
 ```
 
 ```
@@ -24,7 +25,10 @@ lmb frogfind.com
 lmb https://protoweb.org/
 lmb example.com/d/intro.html | more
 lmb example.com > /tmp/page.txt
+lmb -p https://www.yahoo.com/
 ```
+
+With `-p` every page comes through the proxy in `/etc/proxy`: see [Through a proxy](#through-a-proxy).
 
 With no scheme, `http://` is assumed. A modem must have answered `AT` at boot (bit 6 of `$02A7`), otherwise lmb says `no modem on /dev/ttyS0` and exits.
 
@@ -102,6 +106,25 @@ Breadbin/lmb <-> VICE <-> wifitcpser <-> Internet
 
 No archive proxy is needed for ordinary Internet access. See the [wifitcpser README](https://github.com/coding-elena/wifitcpser#readme) for additional modem and VICE settings.
 
+## Through a proxy
+
+`lmb -p` gets every page through an HTTP proxy. Its address is one line, `host:port`, in `/etc/proxy`:
+
+```
+echo 192.168.1.10:8888 > /etc/proxy
+lmb -p https://www.yahoo.com/
+```
+
+lmb dials the proxy instead of the site, without TLS, and asks for the whole address (`GET https://www.yahoo.com/ HTTP/1.0`). The proxy makes the secure connection, so `https://` works on modems that have no TLS too: a WiFi SIXFOUR, an Ultimate's. Between the C64 and the proxy nothing is encrypted.
+
+`-p` holds until lmb quits: links, redirects, `B`, searches and typed addresses all go through the proxy, and lmb never dials a site by itself. Without `-p`, `/etc/proxy` is not read.
+
+| Message | Why |
+|---|---|
+| `lmb: no proxy: set it in /etc/proxy` | there is no such file |
+| `lmb: bad address in /etc/proxy` | it isn't `host:port` (the port is needed; no `http://`, no path; 60 characters at most) |
+| `lmb: the proxy doesn't answer` | the call to it failed: is it running, and does it listen on that address? |
+
 ## Browsing the old web with TimeBackProxy
 
 For browsing historical websites, use [**TimeBackProxy**](https://github.com/coding-elena/timebackproxy) (*Turn back time. Browse the past.*), a lightweight Python HTTP proxy that retrieves archived pages from the Wayback Machine and OoCities. Its text mode simplifies HTML for old browsers such as lmb, while keeping links navigable.
@@ -112,7 +135,17 @@ Start TimeBackProxy on the host computer:
 python3 timebackproxy.py --source auto --date 1994 --textmode --petscii
 ```
 
-Instead of the live-web modem command above, start wifitcpser with proxy support in a second terminal:
+There are two ways to reach it: `lmb -p`, with any modem, or wifitcpser's `--proxy`.
+
+**With `lmb -p`.** On a real C64 the proxy must listen on the network, not only on its own computer (its default): add `--host` with the computer's address, and put the same address in `/etc/proxy`. Anyone on that network can then use it.
+
+```sh
+python3 timebackproxy.py --host 192.168.1.10 --source auto --date 1994 --textmode --petscii
+```
+
+In VICE leave `--host` out and use `127.0.0.1:8888` in `/etc/proxy`. `https://` addresses work, and show the archived page.
+
+**With wifitcpser's `--proxy`.** Instead of the live-web modem command above, start wifitcpser with proxy support in a second terminal:
 
 ```sh
 python3 wifitcpser.py -v 25232 -s 9600 --ssid free --proxy 127.0.0.1:8888
@@ -125,7 +158,7 @@ lmb http://www.yahoo.com/
 lmb http://www.altavista.com/
 ```
 
-wifitcpser routes ordinary HTTP calls through TimeBackProxy transparently; no proxy configuration is needed in lmb. Use HTTP rather than HTTPS addresses for archived browsing.
+wifitcpser routes ordinary HTTP calls through TimeBackProxy transparently; no proxy configuration is needed in lmb. Use HTTP rather than HTTPS addresses this way: https calls bypass the proxy.
 
 To change the requested archive year, enter `http://snapshot/1997` at the lmb prompt. TimeBackProxy redirects to the last successfully loaded page. Full Wayback timestamps are also accepted, for example `http://snapshot/19961017235908`.
 
@@ -163,7 +196,7 @@ What is skipped: POST forms, hidden fields, buttons, every field after the first
 
 ## Features and limits
 
-**The network.** lmb opens `/dev/ttyS0`, dials `ATDT"host:80"` (or `ATDS"host:443"` for https, where the modem does the TLS), waits for `CONNECT`, sends an HTTP/1.0 request and reads until the modem reports `NO CARRIER`. The request is:
+**The network.** lmb opens `/dev/ttyS0`, dials `ATDT"host:80"` (or `ATDS"host:443"` for https, where the modem does the TLS; without quotes, and no https unless with `-p`, on a WiFi SIXFOUR or an Ultimate's modem), waits for `CONNECT`, sends an HTTP/1.0 request and reads until the modem reports `NO CARRIER`. The request is:
 
 ```
 GET /path HTTP/1.0
@@ -182,7 +215,7 @@ The `[Lynx]` matters: sites made for old computers look for a known old browser.
 
 **Redirects.** A 3xx answer with a `Location` is followed, http to https too, up to 3 times. The server has already hung up, so lmb sends no `+++ATH` (the modem, back in command mode, would take it as a command): it drops whatever still arrives until the line has been silent for a second, then dials the new address.
 
-**Timeouts.** About 60 s to connect, and 30 s of silence after the last data ends the page (`lmb: timed out`; what came is still shown).
+**Timeouts.** About 60 s to connect, 90 s for the server to start its answer (an archive can be slow), and then 30 s of silence after the last data ends the page (`lmb: timed out`, under what came).
 
 | Limit | Value |
 |---|---|
@@ -201,12 +234,12 @@ lmb is a normal relocatable Breadbin program. The loader gives it a run of 256-b
 
 | Part | Bytes | What |
 |---|---|---|
-| CODE | 5309 | the program |
-| RODATA | 759 | messages, the request, the tag table (185 bytes), entities, attribute names |
-| BSS | 1438 | buffers and state, below |
-| **Total in RAM** | **7506** | **30 pages**, about a quarter of the 31 KB program pool |
-| Zero page | 4 | `ptr`, `sptr` (besides the system's own, such as `r0` and `r1`) |
-| `/bin/lmb` on disk | 7879 | the CX file: the program and its relocation data |
+| CODE | 5471 | the program |
+| RODATA | 857 | messages, the request, the tag table (185 bytes), entities, attribute names |
+| BSS | 1424 | buffers and state, below |
+| **Total in RAM** | **7752** | **31 pages**, about a quarter of the 31 KB program pool |
+| Zero page | 13 | `ptr`, `sptr` and the nine most used state bytes (besides the system's own, such as `r0` and `r1`) |
+| `/bin/lmb` on disk | 7985 | the CX file: the program and its relocation data |
 
 The BSS, largest first:
 
@@ -216,17 +249,17 @@ The BSS, largest first:
 | `url` | 200 | the address of the page being shown |
 | `bpath` | 200 | the page's path, to resolve relative links against |
 | `ilo`, `ihi` | 99 + 99 | where each link starts in the link file |
-| `cbuf` | 80 | the line typed at the prompt |
-| `cmd` | 71 | the dial command |
+| `cbuf` (`cmd`) | 80 | the line typed at the prompt, then the dial command |
 | `ibuf` | 64 | bytes just read from the line |
 | `fbuf` | 64 | the action of the open form |
+| `phost` | 61 | the proxy, with `-p` |
 | `bhost` | 60 | the page's host |
-| `obuf` | 48 | a prompt or a list line |
+| `obuf` | 48 | a list line |
 | `lbuf`, `wbuf` | 41 + 39 | the line and the word being filled |
 | `tbuf` | 40 | the title |
 | `n_lnk`, `n_bak` | 16 + 16 | the names of the two temp files |
 | `key`, `aname`, `vbuf` | 10 + 7 + 8 | a tag or entity name, an attribute name, a method or type value |
-| the rest | about 75 | one-byte state: renderer, HTTP, paging, links, timeouts |
+| the rest | about 70 | one-byte state: renderer, HTTP, paging, links, timeouts |
 
 The page itself is never stored: each byte goes through the renderer as it arrives. What would not fit in RAM goes to two files in `/tmp` (fast with an REU or GeoRAM, on the boot disk without), both removed when lmb exits:
 
@@ -239,7 +272,7 @@ Only the links' offsets (`ilo`/`ihi`) are in RAM; following link `n` seeks to it
 
 ## Code structure
 
-All of lmb is one source file, `src/bin/lmb.s` (about 2900 lines, ca65). It uses the system calls and three library routines (`eprint`, `argn`, `perr`).
+All of lmb is one source file, `src/bin/lmb.s` (about 3100 lines, ca65). It uses the system calls and three library routines (`eprint`, `argn`, `perr`).
 
 ### The flow
 
