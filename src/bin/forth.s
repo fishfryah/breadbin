@@ -1,5 +1,5 @@
 ; forth.s
-; Breadbin Forth – dictionary + colon definitions
+; Breadbin Forth
 
 .include "../../include/breadbin.inc"
 
@@ -46,9 +46,6 @@ DSTACK_SIZE = 256
 RSTACK_SIZE = 256
 DICT_SIZE   = 8192
 
-;FIX;
-;TIB_SIZE    = 128
-;FBUF_SIZE   = 128
 TIB_SIZE    = 255
 FBUF_SIZE   = 255
 
@@ -714,14 +711,6 @@ push_cell:
 ; REFILL (Line-buffered for files with safe long-line splitting)
 ; ------------------------------------------------------------
 
-;refill:
-;        lda in_fd
-;        jsr SYS_ISATTY
-;        bcc @tty_read           ; Carry Clear = interactive TTY
-;
-;        ; --- Buffered File Line Reader ---
-;        ldx #0                  ; X = write index into tib
-
 refill:
         lda is_tty
         beq @file_read
@@ -1328,33 +1317,6 @@ paren_comment:
         lda #0
         sta in_comment
 @done:  rts
-
-;backslash_comment:
-;        ldy tibptr
-;@loop:
-;        lda tib,y
-;        beq @done
-;        iny
-;        jmp @loop
-;@done:
-;        sty tibptr
-;        rts
-;
-;paren_comment:
-;        lda #1
-;        sta in_comment
-;@loop:
-;        ldy tibptr
-;        lda tib,y
-;        beq @done               ; end of line, stay in_comment=1
-;        inc tibptr
-;        cmp #')'
-;        beq @closed
-;        jmp @loop
-;@closed:
-;        lda #0
-;        sta in_comment
-;@done:  rts
 
 do_comp:
         lda #<do_runtime
