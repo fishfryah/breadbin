@@ -173,11 +173,37 @@ program loaded from a file can ask the user questions.
 | `bl` | `( -- 32 )` | The space character. |
 | `char` | `( "c" -- c )` | Character code of the first letter of the next word. Use outside definitions. |
 | `[char]` | `( "c" -- )` | Inside a definition, compile the character code of the next word as a literal. |
+| `raw` | `( -- )` | Switch the console to **raw mode**: `key` returns each key as it is pressed, with no Enter, no echo and no line editing. |
+| `cooked` | `( -- )` | Back to line mode: echo, editing, and a line is delivered only after Enter. |
+| `conmode` | `( n -- )` | `0` cooked, `1` raw, `2` raw without the blinking cursor (for a program that draws its own screen). |
+| `key?` | `( -- flag )` | True if `key` would return at once instead of waiting. Mainly useful in raw mode. |
 | `number?` | `( addr u -- n flag )` | Convert *u* characters at *addr* to a number. *flag* is -1 and *n* is the value on success. On failure *flag* is 0 and *n* is 0. Accepts decimal digits with an optional leading `-`, up to 7 characters. |
 
-`key` returns characters as the console delivers them, so a line ends with 10
-(newline). On a normal terminal a line must be finished with Enter before `key`
-sees it. `accept` and `key` share one buffer, so they can be mixed freely: `key`
+`key` returns characters as the console delivers them. In **cooked** mode (the
+default) a line ends with 10 and must be finished with Enter before `key` sees it.
+In **raw** mode `key` returns each key at once. Return arrives as 10, Delete as 8,
+and the cursor and function keys arrive as the codes below.
+
+| Key | Code | Key | Code |
+|---|---|---|---|
+| Up | 16 | Home | 1 |
+| Down | 14 | Clr | 12 |
+| Left | 2 | Delete | 8 |
+| Right | 6 | Return | 10 |
+| F1 F3 F5 F7 | 133 134 135 136 | Ctrl-A to Ctrl-Z | 1 to 26 |
+
+The mode change applies to the console only. If standard input is a file or a pipe,
+`raw` and `cooked` have no effect, `key` simply reads the file, and `key?` is always
+true. Switching mode discards any half-read line. When `forth` is waiting for a
+command at its own prompt the console is always cooked again, and the kernel
+returns the console to cooked mode when the program exits.
+
+In raw mode `accept` does its own echo and editing: it echoes the characters,
+handles Delete, and ignores cursor and function keys, so it can be used for
+text entry in a raw-mode program.
+
+`key?` looks at the C64 KERNAL keyboard queue length (location `$C6`), so it is
+specific to a real or emulated C64 console. `accept` and `key` share one buffer, so they can be mixed freely: `key`
 takes the next character of the line `accept` has not consumed.
 
 A prompt-and-answer example:
@@ -315,6 +341,9 @@ errors, usually `compile only` or `?word`, until the definition's `;`.
 | Console line (`key`, `accept`) | 254 characters read at a time. |
 | `pad` | 128 bytes. |
 
+The program itself is about 8.3 KB of code and text, plus about 9.7 KB of working
+storage (the dictionary, stacks and buffers).
+
 The data stack is checked before every primitive runs. This costs about a quarter
 of the speed of a tight loop. Assemble with `STACK_CHECK = 0` to remove the check.
 
@@ -363,7 +392,7 @@ forth program.fs
 * A definition is hidden until `;`, so it must use `recurse` to call itself.
 * Numbers are decimal only. There is no `base`, `hex` or `decimal`.
 * Not provided: `create`, `does>`, `execute`, `'`, `leave`, `?do`, `again`,
-  `bye`, `key?` (a key-pressed test), single-keypress input without Enter.
+  `bye`.
 * An error discards the rest of the line, not the whole input, and a file load
   continues after an error.
 * A definition still open at the end of a file is reported (`unfinished definition`) and discarded.
@@ -391,14 +420,16 @@ For people modifying the interpreter.
 * **CFA values:** a primitive stores its machine-code address. A colon
   definition stores `$FFFF`, a variable `$FFFE`, and a constant `$FFFD`.
 * **Zero page:** `$23` IP, `$25` HERE, `$27` data stack pointer, `$29` return
-  stack pointer, `$2B`–`$2F` temporaries.
+  stack pointer, `$2B`–`$2F` temporaries. All of these lie in `$23`–`$2F`, the
+  range `breadbin.inc` reserves for programs.
 * **Errors:** `throw` takes a message in A/X, restores the hardware stack to
   its level at the start of the current line, and resumes the outer
   interpreter. Any primitive may call it.
 * **Registration:** `REGW "name", label` adds a built-in word.
   `REGW_IMM` adds an immediate word, and `REGW_CIMM` an immediate compile-only
   one.
-* **System dependencies:** `SYS_ISATTY` reports a non-terminal with carry set,
+* **System dependencies:** `SYS_CONMODE` (0 cooked, 1 raw, 2 raw without cursor),
+  `SYS_ISATTY` reports a non-terminal with carry set,
   `parse_dec` is used for unsigned digits only, and `SYS_PRINTDEC` prints
   unsigned.
 

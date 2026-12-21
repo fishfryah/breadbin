@@ -740,6 +740,32 @@ definitions.</td>
 a literal.</td>
 </tr>
 <tr class="even">
+<td><code>raw</code></td>
+<td><code>( -- )</code></td>
+<td>Switch the console to <strong>raw mode</strong>: <code>key</code>
+returns each key as it is pressed, with no Enter, no echo and no line
+editing.</td>
+</tr>
+<tr class="odd">
+<td><code>cooked</code></td>
+<td><code>( -- )</code></td>
+<td>Back to line mode: echo, editing, and a line is delivered only after
+Enter.</td>
+</tr>
+<tr class="even">
+<td><code>conmode</code></td>
+<td><code>( n -- )</code></td>
+<td><code>0</code> cooked, <code>1</code> raw, <code>2</code> raw
+without the blinking cursor (for a program that draws its own
+screen).</td>
+</tr>
+<tr class="odd">
+<td><code>key?</code></td>
+<td><code>( -- flag )</code></td>
+<td>True if <code>key</code> would return at once instead of waiting.
+Mainly useful in raw mode.</td>
+</tr>
+<tr class="even">
 <td><code>number?</code></td>
 <td><code>( addr u -- n flag )</code></td>
 <td>Convert <em>u</em> characters at <em>addr</em> to a number.
@@ -749,12 +775,69 @@ optional leading <code>-</code>, up to 7 characters.</td>
 </tr>
 </tbody>
 </table>
-<p><code>key</code> returns characters as the console delivers them, so
-a line ends with 10 (newline). On a normal terminal a line must be
-finished with Enter before <code>key</code> sees it. <code>accept</code>
-and <code>key</code> share one buffer, so they can be mixed freely:
-<code>key</code> takes the next character of the line
-<code>accept</code> has not consumed.</p>
+<p><code>key</code> returns characters as the console delivers them. In
+<strong>cooked</strong> mode (the default) a line ends with 10 and must
+be finished with Enter before <code>key</code> sees it. In
+<strong>raw</strong> mode <code>key</code> returns each key at once.
+Return arrives as 10, Delete as 8, and the cursor and function keys
+arrive as the codes below.</p>
+<table>
+<thead>
+<tr class="header">
+<th>Key</th>
+<th>Code</th>
+<th>Key</th>
+<th>Code</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Up</td>
+<td>16</td>
+<td>Home</td>
+<td>1</td>
+</tr>
+<tr class="even">
+<td>Down</td>
+<td>14</td>
+<td>Clr</td>
+<td>12</td>
+</tr>
+<tr class="odd">
+<td>Left</td>
+<td>2</td>
+<td>Delete</td>
+<td>8</td>
+</tr>
+<tr class="even">
+<td>Right</td>
+<td>6</td>
+<td>Return</td>
+<td>10</td>
+</tr>
+<tr class="odd">
+<td>F1 F3 F5 F7</td>
+<td>133 134 135 136</td>
+<td>Ctrl-A to Ctrl-Z</td>
+<td>1 to 26</td>
+</tr>
+</tbody>
+</table>
+<p>The mode change applies to the console only. If standard input is a
+file or a pipe, <code>raw</code> and <code>cooked</code> have no effect,
+<code>key</code> simply reads the file, and <code>key?</code> is always
+true. Switching mode discards any half-read line. When
+<code>forth</code> is waiting for a command at its own prompt the
+console is always cooked again, and the kernel returns the console to
+cooked mode when the program exits.</p>
+<p>In raw mode <code>accept</code> does its own echo and editing: it
+echoes the characters, handles Delete, and ignores cursor and function
+keys, so it can be used for text entry in a raw-mode program.</p>
+<p><code>key?</code> looks at the C64 KERNAL keyboard queue length
+(location <code>$C6</code>), so it is specific to a real or emulated C64
+console. <code>accept</code> and <code>key</code> share one buffer, so
+they can be mixed freely: <code>key</code> takes the next character of
+the line <code>accept</code> has not consumed.</p>
 <p>A prompt-and-answer example:</p>
 <pre><code>: ask-number ( -- n )
   .&quot; Number? &quot;
@@ -1032,6 +1115,8 @@ so 120 cells are usable.</td>
 </tr>
 </tbody>
 </table>
+<p>The program itself is about 8.3 KB of code and text, plus about 9.7
+KB of working storage (the dictionary, stacks and buffers).</p>
 <p>The data stack is checked before every primitive runs. This costs
 about a quarter of the speed of a tight loop. Assemble with
 <code>STACK_CHECK = 0</code> to remove the check.</p>
@@ -1064,9 +1149,7 @@ space.</li>
 <code>hex</code> or <code>decimal</code>.</li>
 <li>Not provided: <code>create</code>, <code>does&gt;</code>,
 <code>execute</code>, <code>'</code>, <code>leave</code>,
-<code>?do</code>, <code>again</code>, <code>bye</code>,
-<code>key?</code> (a key-pressed test), single-keypress input without
-Enter.</li>
+<code>?do</code>, <code>again</code>, <code>bye</code>.</li>
 <li>An error discards the rest of the line, not the whole input, and a
 file load continues after an error.</li>
 <li>A definition still open at the end of a file is reported
@@ -1097,17 +1180,19 @@ address. A colon definition stores <code>$FFFF</code>, a variable
 <code>$FFFE</code>, and a constant <code>$FFFD</code>.</li>
 <li><strong>Zero page:</strong> <code>$23</code> IP, <code>$25</code>
 HERE, <code>$27</code> data stack pointer, <code>$29</code> return stack
-pointer, <code>$2B</code>–<code>$2F</code> temporaries.</li>
+pointer, <code>$2B</code>–<code>$2F</code> temporaries. All of these lie
+in <code>$23</code>–<code>$2F</code>, the range
+<code>breadbin.inc</code> reserves for programs.</li>
 <li><strong>Errors:</strong> <code>throw</code> takes a message in A/X,
 restores the hardware stack to its level at the start of the current
 line, and resumes the outer interpreter. Any primitive may call it.</li>
 <li><strong>Registration:</strong> <code>REGW "name", label</code> adds
 a built-in word. <code>REGW_IMM</code> adds an immediate word, and
 <code>REGW_CIMM</code> an immediate compile-only one.</li>
-<li><strong>System dependencies:</strong> <code>SYS_ISATTY</code>
-reports a non-terminal with carry set, <code>parse_dec</code> is used
-for unsigned digits only, and <code>SYS_PRINTDEC</code> prints
-unsigned.</li>
+<li><strong>System dependencies:</strong> <code>SYS_CONMODE</code> (0
+cooked, 1 raw, 2 raw without cursor), <code>SYS_ISATTY</code> reports a
+non-terminal with carry set, <code>parse_dec</code> is used for unsigned
+digits only, and <code>SYS_PRINTDEC</code> prints unsigned.</li>
 </ul>
 <h2 id="see-also">SEE ALSO</h2>
 <p><em>Forth-83</em> and <em>Forth-2012</em> for the standard

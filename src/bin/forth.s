@@ -1,5 +1,5 @@
 ; forth.s
-; Breadbin Forth
+; Breadbin Forth – dictionary + colon definitions
 
 .include "../../include/breadbin.inc"
 
@@ -46,6 +46,9 @@ DSTACK_SIZE = 256
 RSTACK_SIZE = 256
 DICT_SIZE   = 8192
 
+;FIX;
+;TIB_SIZE    = 128
+;FBUF_SIZE   = 128
 TIB_SIZE    = 255
 FBUF_SIZE   = 255
 
@@ -130,6 +133,8 @@ ty_ptr:         .res 2          ; type: source pointer
 ty_cnt:         .res 2          ;       remaining count
 padbuf:         .res 128        ; the scratch area returned by pad
 numbuf:         .res 9          ; number? works on a NUL-terminated copy
+con_flag:       .res 1          ; nonzero while the console is in raw mode
+acc_ch:         .res 1          ; accept: character being echoed
 clock_buf:      .res 4
 dictionary:     .res DICT_SIZE
 dstack:         .res DSTACK_SIZE
@@ -209,6 +214,7 @@ forth_init:
         sta line_trunc
         sta kbuf_len
         sta kbuf_pos
+        sta con_flag
         lda #<dictionary
         sta here
         sta saved_here
@@ -339,6 +345,10 @@ forth_init:
         REGW "char",     char_prim
         REGW_CIMM "[char]", bchar_comp
         REGW "number?",  numq_prim
+        REGW "conmode",  conmode_prim
+        REGW "raw",      raw_prim
+        REGW "cooked",   cooked_prim
+        REGW "key?",     keyq_prim
 
         rts
 
@@ -357,6 +367,11 @@ quit:
 @loop:
         lda is_tty
         beq @no_prompt
+        lda con_flag            ; at the prompt the console is always cooked
+        beq @cooked
+        lda #0
+        jsr set_conmode
+@cooked:
         lda #<prompt
         ldx #>prompt
         jsr print
@@ -710,6 +725,14 @@ push_cell:
 ; ------------------------------------------------------------
 ; REFILL (Line-buffered for files with safe long-line splitting)
 ; ------------------------------------------------------------
+
+;refill:
+;        lda in_fd
+;        jsr SYS_ISATTY
+;        bcc @tty_read           ; Carry Clear = interactive TTY
+;
+;        ; --- Buffered File Line Reader ---
+;        ldx #0                  ; X = write index into tib
 
 refill:
         lda is_tty
@@ -1317,6 +1340,33 @@ paren_comment:
         lda #0
         sta in_comment
 @done:  rts
+
+;backslash_comment:
+;        ldy tibptr
+;@loop:
+;        lda tib,y
+;        beq @done
+;        iny
+;        jmp @loop
+;@done:
+;        sty tibptr
+;        rts
+;
+;paren_comment:
+;        lda #1
+;        sta in_comment
+;@loop:
+;        ldy tibptr
+;        lda tib,y
+;        beq @done               ; end of line, stay in_comment=1
+;        inc tibptr
+;        cmp #')'
+;        beq @closed
+;        jmp @loop
+;@closed:
+;        lda #0
+;        sta in_comment
+;@done:  rts
 
 do_comp:
         lda #<do_runtime
@@ -3564,34 +3614,53 @@ accept_prim:                    ; accept ( addr n1 -- n2 )  read a line, n2 char
         sta acc_cnt+1
 @loop:
         jsr kb_get
-        bcs @eof
+        bcc @got
+        jmp @eof
+@got:
+        ldx con_flag
+        bne @rawkey
         cmp #10
-        beq @done
-        cmp #13
-        beq @cr
-        pha
-        lda acc_cnt             ; room left?  (extra characters are discarded)
-        cmp acc_max
-        lda acc_cnt+1
-        sbc acc_max+1
-        bcs @skip
+        bne @n1
+        jmp @done
+@n1:    cmp #13
+        bne @n2
+        jmp @cr
+@n2:    jsr acc_store
+        jmp @loop
+@rawkey:                        ; raw console: the kernel does no echo or editing
+        cmp #10
+        beq @rawnl
+        cmp #8
+        beq @rawdel
+        cmp #32
+        bcc @loop               ; other control keys are ignored
+        cmp #127
+        bcs @loop               ; cursor and function keys are ignored
+        sta acc_ch
+        jsr acc_store
+        bcc @loop               ; line is full: ignore
+        lda acc_ch
+        jsr SYS_PUTC
+        jmp @loop
+@rawdel:
+        lda acc_cnt
+        ora acc_cnt+1
+        beq @loop
         lda acc_ptr
-        sta TMP0
-        lda acc_ptr+1
-        sta TMP1
-        ldy #0
-        pla
-        sta (TMP0),y
-        inc acc_ptr
-        bne @p
-        inc acc_ptr+1
-@p:     inc acc_cnt
-        bne @loop
-        inc acc_cnt+1
+        bne @d1
+        dec acc_ptr+1
+@d1:    dec acc_ptr
+        lda acc_cnt
+        bne @d2
+        dec acc_cnt+1
+@d2:    dec acc_cnt
+        lda #8
+        jsr SYS_PUTC
         jmp @loop
-@skip:
-        pla
-        jmp @loop
+@rawnl:
+        lda #10
+        jsr SYS_PUTC
+        jmp @done
 @cr:                            ; CR, or CR LF: swallow the LF
         lda kbuf_pos
         cmp kbuf_len
@@ -3620,6 +3689,34 @@ accept_prim:                    ; accept ( addr n1 -- n2 )  read a line, n2 char
         sta (DSP),y
         iny
         sta (DSP),y
+        rts
+
+; acc_store: A = character.  Keep it if there is room (carry set), else drop it.
+acc_store:
+        pha
+        lda acc_cnt
+        cmp acc_max
+        lda acc_cnt+1
+        sbc acc_max+1
+        bcs @full
+        lda acc_ptr
+        sta TMP0
+        lda acc_ptr+1
+        sta TMP1
+        ldy #0
+        pla
+        sta (TMP0),y
+        inc acc_ptr
+        bne @p
+        inc acc_ptr+1
+@p:     inc acc_cnt
+        bne @s
+        inc acc_cnt+1
+@s:     sec
+        rts
+@full:
+        pla
+        clc
         rts
 
 type_prim:                      ; type ( addr u -- )
@@ -3776,6 +3873,64 @@ numq_prim:                      ; number? ( addr u -- n flag )  decimal, optiona
         iny
         sta (DSP),y
         rts
+
+; ------------------------------------------------------------
+; Console modes and key?
+; ------------------------------------------------------------
+
+; set_conmode: A = 0 cooked, 1 raw, 2 raw without the blinking cursor.
+; Ignored when standard input is not the console.  Raw mode is released by
+; the kernel when the program exits.
+set_conmode:
+        pha
+        jsr SYS_CONMODE
+        pla
+        bcs @fail
+        sta con_flag
+        lda #0
+        sta kbuf_len            ; drop any half-read line from the old mode
+        sta kbuf_pos
+        rts
+@fail:
+        lda #0
+        sta con_flag
+        rts
+
+conmode_prim:                   ; conmode ( n -- )  0 cooked, 1 raw, 2 raw without cursor
+        jsr need1
+        ldy #0
+        lda (DSP),y
+        and #3
+        pha
+        jsr drop
+        pla
+        jmp set_conmode
+
+raw_prim:                       ; raw ( -- )  keys arrive one at a time, no echo
+        lda #1
+        jmp set_conmode
+
+cooked_prim:                    ; cooked ( -- )  line input with echo and editing
+        lda #0
+        jmp set_conmode
+
+keyq_prim:                      ; key? ( -- flag )  would key return without waiting?
+        lda kbuf_pos
+        cmp kbuf_len
+        bcc @yes                ; characters already buffered
+        lda #0                  ; fd 0
+        jsr SYS_ISATTY          ; carry set: a file or pipe, reads do not wait
+        bcs @yes
+        cpx #0
+        bne @yes                ; serial line: not supported, report ready
+        lda $C6                 ; C64 KERNAL keyboard queue length
+        beq @no
+@yes:   lda #$FF
+        bne @push
+@no:    lda #0
+@push:  sta TMP0
+        sta TMP1
+        jmp push_cell
 
 ; ------------------------------------------------------------
 ; RODATA
