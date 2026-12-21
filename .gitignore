@@ -4,4 +4,3 @@ build/
 __pycache__/
 .remember/
 .claude/settings.local.json
-forth.ignore/
