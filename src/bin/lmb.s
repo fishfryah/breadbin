@@ -1,6 +1,11 @@
 ; lmb: a line mode browser, after CERN's Line Mode Browser (1991)
 ;
-;   lmb [http[s]://]<address>[/page]
+;   lmb [-p] [http[s]://]<address>[/page]
+;
+; With -p every page comes through the HTTP proxy in /etc/proxy, one line,
+; host:port (getproxy): lmb dials the proxy, never the site, and asks for
+; the whole address (GET https://host/page). The proxy does the TLS, so https
+; works on any modem. Without -p the file is not read.
 ;
 ; The network is the Hayes modem line on /dev/ttyS0, as for fetch: lmb
 ; dials ATDT"<address>:80" (ATDS"<address>:443" for https: the modem does
@@ -56,6 +61,11 @@
 ; in /tmp/lmb<pid>.bak, in records of 200 bytes: the first page (for H),
 ; then a ring of 32 to go back to. Both files are removed on exit.
 ;
+; The U64 disk's lmb (assembled with UCI) has no modem: the Ultimate opens
+; each TCP connection itself (ucinet.s, when the kernel found its command
+; interface at boot), a page ends when the server closes it, and a page is
+; left by closing it. No https without -p: no Ultimate firmware does TLS.
+;
 ; Exit codes: 0 done, 1 usage, no modem, line or file error, or the first
 ; page could not be loaded.
 ;
@@ -63,8 +73,13 @@
 
 .include "../../include/breadbin.inc"
 .import eprint, argn, perr
+.ifdef UCI
+.import uci_open, uci_read, uci_write, uci_close, uci_err
+UBUF   = 255            ; read at once from the Ultimate
+.endif
 
 TTY_ON = $02A7          ; bit 6 set = a Hayes modem answered AT at boot
+PLAIN  = $18            ; bit 4 a WiFi SIXFOUR, bit 3 an Ultimate's
 TTY_ST = $02A8          ; the ACIA status, kept up to date by the NMI:
                         ; bit 5 DCD, bit 6 DSR (1 = off). lmb never reads
                         ; the chip itself: that would ack its NMI
@@ -75,6 +90,7 @@ BUFSZ  = 64
 STEP   = 5              ; jiffies slept when the line has nothing
 DIAL_TICKS = 600        ; about 60 s to connect
 REDIR_TICKS = 60       ; about 5 s: the longest wait for the carrier to go
+FIRST_TICKS = 1080      ; 90 s (of STEP jiffies) for the answer to start (slow archives)
 IDLE_TICKS = 300        ; about 30 s of silence after the last data
 MAXHOST = 60            ; longest address
 MAXURL = 199            ; longest URL (and its buffers hold 200 bytes)
@@ -130,17 +146,22 @@ A_INPUT = 11
 .segment "ZEROPAGE"
 ptr:    .res 2
 sptr:   .res 2
+; often used: zero page makes each use a byte shorter
+tmp:    .res 1
+ts:     .res 1          ; tag state
+tmp2:   .res 1
+llen:   .res 1
+rst:    .res 1          ; renderer state
+tclose: .res 1          ; </...>
+klen:   .res 1
+space:  .res 1          ; a space before the next word
+nlinks: .res 1
 
 .segment "CODE"
 start:  lda #$ff
         sta fd
         sta lfd
         sta bfd
-        lda #0
-        sta conn
-        sta loaded
-        sta btop
-        sta bcnt
         lda argc
         cmp #2
         bcs @arg
@@ -150,6 +171,29 @@ start:  lda #$ff
         lda #1
         jmp SYS_EXIT
 @arg:   lda #1
+        jsr argn
+        sta ptr
+        stx ptr+1
+        ldy #0
+        lda (ptr),y         ; -p: through the proxy
+        cmp #'-'
+        bne @cp
+        iny
+        lda (ptr),y
+        cmp #'p'
+        bne @use
+        iny
+        lda (ptr),y
+        bne @use
+        lda argc
+        cmp #3
+        bcc @use
+        jsr getproxy
+        bcc @prox
+        jsr err
+        lda #1
+        jmp SYS_EXIT
+@prox:  lda #2
         jsr argn
         sta ptr
         stx ptr+1
@@ -169,11 +213,19 @@ start:  lda #$ff
         bcs @nt
         lda #1
 @nt:    sta inter
+.ifdef UCI
+        lda TTY_ON          ; the Ultimate's command interface, found at boot
+        and #TTY_UCI
+        bne @modem
+        lda #<s_ucioff
+        ldx #>s_ucioff
+.else
         bit TTY_ON          ; a modem line only (bit 6 -> V)
         bvs @modem
         lda #<s_nomodem
         ldx #>s_nomodem
-        jsr eprint
+.endif
+        jsr err
         lda #1
         jmp SYS_EXIT
 @modem: jsr SYS_GETPID
@@ -192,6 +244,7 @@ start:  lda #$ff
 @b1:    sta bfd
         lda #0              ; record 0: the home page
         jsr bput
+.ifndef UCI
         setr0 s_dev
         lda #O_RDWR | O_NONBLOCK
         jsr SYS_OPEN
@@ -206,9 +259,81 @@ start:  lda #$ff
         jsr perr
         jmp quit1
 @ok:    jsr drain
+.endif
         tsx                 ; load and the commands come back to here
         stx savesp
         jmp load
+
+; getproxy: /etc/proxy -> phost/phlen. It is host:port up to the first
+; space or the end of the line; the port must be there, a scheme or a path
+; must not. C set: A/X = the message
+getproxy: setr0 s_proxy
+        lda #O_RDONLY
+        jsr SYS_OPEN
+        bcc @o
+        lda #<s_nopfile
+        ldx #>s_nopfile
+        sec
+        rts
+@o:     pha
+        lda #<phost
+        ldy #>phost
+        ldx #MAXHOST+1      ; (one more: too long shows)
+        jsr setio
+        pla
+        pha
+        jsr SYS_READ
+        pla
+        php
+        pha
+        lda r1
+        sta tmp
+        pla
+        jsr SYS_CLOSE
+        plp
+        bcs @bad
+        ldx #0
+        stx tmp2            ; where the port starts (0: no : yet)
+@l:     cpx tmp
+        beq @end
+        lda phost,x
+        cmp #' '+1
+        bcc @end
+        cmp #'/'
+        beq @bad
+        cmp #'"'
+        beq @bad
+        cmp #':'
+        beq @col
+        ldy tmp2
+        beq @n
+        cmp #'0'            ; the port: digits
+        bcc @bad
+        cmp #'9'+1
+        bcs @bad
+@n:     inx
+        cpx #MAXHOST+1
+        bcc @l
+@bad:   lda #<s_badproxy
+        ldx #>s_badproxy
+        sec
+        rts
+@col:   lda tmp2
+        bne @bad
+        cpx #0
+        beq @bad
+        inx
+        stx tmp2
+        bne @l
+@end:   lda tmp2
+        beq @bad
+        cpx tmp2
+        beq @bad            ; nothing after the :
+        cpx #MAXHOST+1
+        bcs @bad
+        stx phlen
+        clc
+        rts
 
 ; abort: leave whatever is going on (a page, a prompt) and load url
 abort:  ldx savesp
@@ -223,52 +348,36 @@ reload: jsr showurl          ; first of all: clear, the destination on top
         jsr hangif
         lda #0
         sta nlinks
-        sta lflo
-        sta lfhi
-        sta inlink
-        sta inform
         sta llen
-        sta wlen
         sta space
-        sta pre
-        sta rawm
-        sta intitle
-        sta tlen
-        sta tdone
-        sta lines
         sta rst
-        sta m
-        sta hstate
-        sta hcol
-        sta hline
-        sta hsp
-        sta hstat
-        sta locl
-        sta atend
+        ldx #ZPGN-1
+@z:     sta zpg,x
+        dex
+        bpl @z
         lda #1
         sta blank           ; no empty line at the top
         jsr parse
         bcc @ok
         lda #<s_badurl
         ldx #>s_badurl
-        jsr eprint
+        jsr err
         jmp pgfail
 @ok:    jsr dial
         bcc @con
-        jsr eprint
+        jsr err
         jmp pgfail
 @con:   lda #1
         sta conn
         jsr request
         jsr receive
         bcc endpage
-        jsr eprint          ; timed out: what came is shown
+        jsr endtext         ; timed out: what came is shown, then the message
+        lda #<s_notime      ; (the title bar clears the screen: it goes first)
+        ldx #>s_notime
+        jsr err
 
-endpage: jsr flushword
-        lda llen
-        beq @a
-        jsr eline
-@a:     jsr ensure_title
+endpage: jsr endtext
         lda #1
         sta loaded
         lda inter
@@ -279,6 +388,13 @@ endpage: jsr flushword
         sta atend
 cmdloop: jsr prompt
         jmp cmdloop
+
+; endtext: what is left of the text, and the title if it wasn't shown yet
+endtext: jsr flushword
+        lda llen
+        beq @a
+        jsr eline
+@a:     jmp ensure_title
 
 ; pgfail: the page could not be had. The first one ends lmb, a later one
 ; goes back to the prompt (B returns to where we were)
@@ -470,10 +586,103 @@ lower:  cmp #'A'
 @r:     rts
 
 ; ---------------------------------------------------------------------
+.ifdef UCI
+; dial: the host (bhost, or the proxy in phost) and its port (its own after
+; a ':', else 80) -> uci_open. C clear: connected. C set: A/X = the
+; message. No https without -p: no Ultimate firmware does TLS
+dial:   ldx #0
+        ldy phlen
+        beq @site
+@pp:    lda phost,x         ; the proxy: host:port (getproxy checked it)
+        sta cmd,x
+        inx
+        dey
+        bne @pp
+        beq @split
+@site:  lda bsec
+        beq @sh
+        lda #<s_notls
+        ldx #>s_notls
+        sec
+        rts
+@sh:    ldy hlen
+@hp:    lda bhost,x
+        sta cmd,x
+        inx
+        dey
+        bne @hp
+@split: lda #0
+        sta cmd,x
+        sta uport+1
+        lda #80
+        sta uport
+        ldx #0
+@f:     lda cmd,x           ; a ':': the port follows
+        beq @open
+        cmp #':'
+        beq @port
+        inx
+        bne @f
+@port:  lda #0
+        sta cmd,x           ; the host ends there
+        sta uport
+@d:     inx
+        lda cmd,x
+        beq @open
+        sec
+        sbc #'0'
+        cmp #10
+        bcc @dg
+        lda #<s_badurl
+        ldx #>s_badurl
+        sec
+        rts
+@dg:    pha                 ; uport * 10 + the digit
+        asl uport
+        rol uport+1
+        lda uport
+        sta tmp
+        lda uport+1
+        sta tmp2
+        asl uport
+        rol uport+1
+        asl uport
+        rol uport+1
+        clc
+        lda uport
+        adc tmp
+        sta uport
+        lda uport+1
+        adc tmp2
+        sta uport+1
+        pla
+        clc
+        adc uport
+        sta uport
+        bcc @d
+        inc uport+1
+        jmp @d
+@open:  setr0 cmd
+        lda uport
+        ldx uport+1
+        jsr uci_open
+        bcs @no
+        rts
+@no:    ldy phlen
+        beq @why
+        lda #<s_noproxy
+        ldx #>s_noproxy
+        sec
+        rts
+@why:   jsr uci_err         ; (err adds the rest)
+        sec
+        rts
+
+.else
 ; dial: ATDT"<host>:80" CR (ATDS, :443 for https; no port added when the
 ; address has one) and wait for CONNECT. C clear: connected. C set:
 ; A/X = the message. cmask is the carrier bit from here on (DCD until
-; CONNECT says otherwise)
+; CONNECT says otherwise). With -p: the proxy, as it is in phost, no TLS
 dial:   lda TTY_ST          ; the lines with no call
         sta cidle
         lda #DCD_MASK
@@ -483,12 +692,37 @@ dial:   lda TTY_ST          ; the lines with no call
         sta cmd,y
         dey
         bpl @pf
+        ldx #5
+        lda TTY_ON          ; a WiFi SIXFOUR (UP9600) or an Ultimate's
+        and #PLAIN          ; modem: no quotes, no TLS
+        sta six
+        beq @zi
+        dex                 ; (over the quote)
+        lda phlen
+        bne @hp
+        lda bsec
+        beq @hh
+        lda #<s_notls
+        ldx #>s_notls
+        sec
+        rts
+@zi:    lda phlen
+        bne @hp
         lda bsec
         beq @hh
         lda #'S'
         sta cmd+3
-@hh:    ldx #5
-        ldy #0
+        bne @hh
+@hp:    ldy #0
+@pc:    lda phost,y
+        sta cmd,x
+        inx
+        iny
+        cpy phlen
+        bne @pc
+        sty tmp             ; (it has its port)
+        jmp @suf
+@hh:    ldy #0
         sty tmp
 @cp:    lda bhost,y
         cmp #':'
@@ -499,7 +733,14 @@ dial:   lda TTY_ST          ; the lines with no call
         iny
         cpy hlen
         bne @cp
-        ldy #s_q - s_80
+@suf:   lda six
+        beq @zs
+        ldy #s_80c - s_80
+        lda tmp
+        bne @sf
+        ldy #s_80n - s_80
+        bne @sf
+@zs:    ldy #s_q - s_80
         lda tmp
         bne @sf
         ldy #0
@@ -578,7 +819,11 @@ dial:   lda TTY_ST          ; the lines with no call
         jmp @rd
 @bad:   lda #<s_nocon
         ldx #>s_nocon
-        sec
+        ldy phlen
+        beq @b1
+        lda #<s_noproxy
+        ldx #>s_noproxy
+@b1:    sec
         rts
 @conn:  jsr cdetect
         clc
@@ -598,12 +843,31 @@ cdetect: lda TTY_ST
 @s:     stx cmask
         rts
 
-; request: GET <path> HTTP/1.0, Host, User-Agent, Connection: close
+.endif
+
+; request: GET <path> HTTP/1.0, Host, User-Agent, Connection: close. A
+; proxy gets the scheme and the host before the path
 request: lda #<s_get
         ldy #>s_get
         ldx #4
         jsr putp
-        lda #<bpath
+        lda phlen
+        beq @path
+        lda #<s_http        ; (s_css follows it)
+        ldy #>s_http
+        ldx bsec
+        bne @tls
+        ldx #7
+        bne @sch
+@tls:   lda #<s_https
+        ldy #>s_https
+        ldx #8
+@sch:   jsr putp
+        lda #<bhost
+        ldy #>bhost
+        ldx hlen
+        jsr putp
+@path:  lda #<bpath
         ldy #>bpath
         ldx plen
         jsr putp
@@ -620,11 +884,46 @@ request: lda #<s_get
         ldx #s_end_n
         jmp putp
 
+.ifdef UCI
+; receive: the answer, byte by byte through http, until the server closes
+; the connection, or silence. C set: timed out
+receive: jsr setwait
+@rd:    lda #<ubuf
+        ldy #>ubuf
+        ldx #UBUF
+        jsr setio
+        jsr uci_read
+        bcs @end            ; closed: the end of the page
+        cmp #0
+        bne @got
+        jsr tick
+        bcs @idle
+        jsr nap
+        jmp @rd
+@got:   sta tot
+        lda #0
+        sta ri
+@p:     ldy ri
+        lda ubuf,y
+        jsr http
+        inc ri
+        lda ri
+        cmp tot
+        bne @p
+        jmp receive
+@end:   jsr hangif
+        clc
+        rts
+@idle:  jsr hangif
+        sec
+        rts
+
+.else
 ; receive: the answer, byte by byte through feed, until NO CARRIER, the
-; end of the line or silence. C set: timed out, A/X = the message
+; end of the line or silence. C set: timed out
 receive: lda #0
         sta m
-        settmo IDLE_TICKS
+@more:  jsr setwait
 @rd:    jsr rdat
         bcc @got
         cmp #EAGAIN
@@ -635,7 +934,6 @@ receive: lda #0
         jmp @rd
 @got:   beq @end            ; an empty read
         sta tot
-        settmo IDLE_TICKS
         lda #0
         sta ri
 @p:     ldy ri
@@ -646,7 +944,7 @@ receive: lda #0
         lda ri
         cmp tot
         bne @p
-        jmp @rd
+        jmp @more
 @nc:    lda #0              ; the carrier is gone: no hangup needed
         sta conn
         jsr nap             ; the rest of the modem's message must not
@@ -659,9 +957,19 @@ receive: lda #0
         rts
 @idle:  jsr relm
         jsr hangif
-        lda #<s_notime
-        ldx #>s_notime
         sec
+        rts
+
+.endif
+
+; setwait: how long the line may be silent: FIRST_TICKS until the status
+; line has come (hstat; the end of the modem's CONNECT may come before it),
+; IDLE_TICKS after that
+setwait: lda hstat
+        bne @i
+        settmo FIRST_TICKS
+        rts
+@i:     settmo IDLE_TICKS
         rts
 
 ; feed: A = a byte from the line. The bytes that may be the start of
@@ -776,6 +1084,9 @@ http:   ldx hstate
 redirect: ldx locl
         lda #0
         sta hbuf,x
+.ifdef UCI
+        jsr hangif          ; this answer is over: close it
+.else
         sta wm
         ldy ri              ; the rest of this chunk may already hold
 @rest:  iny                 ; the end of the call: look at it first
@@ -794,6 +1105,7 @@ redirect: ldx locl
 @gone:  lda #0
         sta conn
         jsr quiet           ; discard the trailing modem result
+.endif
 @next:  inc hops
         lda hops
         cmp #4
@@ -808,7 +1120,7 @@ redirect: ldx locl
         bne @e
 @long:  lda #<s_badurl
         ldx #>s_badurl
-@e:     jsr eprint
+@e:     jsr err
         ldx savesp
         txs
         jmp pgfail
@@ -880,19 +1192,23 @@ tagstart: lda #RS_TAG
         sta ts
         sta klen
         sta tclose
-        sta alen
-        sta hhas
-        sta hcap
-        sta fhas
-        sta fovf
-        sta vlen
+        ldx #ZTGN-1
+@z:     sta ztg,x
+        dex
+        bpl @z
         rts
 
 ; tagc: A = a byte inside a tag. ts: 0 start, 1 name, 2 between
 ; attributes, 3 attribute name, 4 after it, 5 value start, 6 quoted
 ; value, 7 unquoted value, 8 skip to >, 9 after <!
 tagc:   sta ch
-        ldx ts
+        ldx ts              ; > ends the tag, except in a quoted value
+        cmp #'>'
+        bne @in
+        cpx #6
+        beq @in
+        jmp tagend
+@in:    cpx #0
         bne tg1
         cmp #'/'
         bne @s1
@@ -913,10 +1229,7 @@ tagc:   sta ch
         jmp tgname
 tg1:    dex
         bne tg2
-tgname: cmp #'>'
-        bne @a
-        jmp tagend
-@a:     cmp #'/'
+tgname: cmp #'/'
         beq @sp
         cmp #' '+1
         bcs @nm
@@ -935,10 +1248,7 @@ tgname: cmp #'>'
         rts
 tg2:    dex
         bne tg3
-        cmp #'>'
-        bne @a
-        jmp tagend
-@a:     cmp #'/'
+        cmp #'/'
         beq @r
         cmp #' '+1
         bcc @r
@@ -956,10 +1266,7 @@ tg3:    dex
         lda #5
         sta ts
         rts
-@a:     cmp #'>'
-        bne @b
-        jmp tagend
-@b:     cmp #' '+1
+@a:     cmp #' '+1
         bcs anc
         lda #4
         sta ts
@@ -983,10 +1290,7 @@ tg4:    dex
         lda #5
         sta ts
 @r:     rts
-@a:     cmp #'>'
-        bne @b
-        jmp tagend
-@b:     lda #0              ; an attribute without a value, then this one
+@a:     lda #0              ; an attribute without a value, then this one
         sta alen
         lda #3
         sta ts
@@ -996,10 +1300,7 @@ tg5:    dex
         bne tg6
         cmp #' '+1
         bcc @r
-        cmp #'>'
-        bne @a
-        jmp tagend
-@a:     cmp #'"'
+        cmp #'"'
         beq @q
         cmp #$27
         beq @q
@@ -1028,17 +1329,10 @@ tg7:    dex
         lda #2
         sta ts
         rts
-@a:     cmp #'>'
-        bne @b
-        jmp tagend
-@b:     jmp vch
+@a:     jmp vch
 tg8:    dex
         bne tg9
-        cmp #'>'
-        bne @r
-        lda #RS_TEXT
-        sta rst
-@r:     rts
+        rts
 tg9:    cmp #'-'            ; after <!: -- starts a comment
         bne @a
         inc bangn
@@ -1050,13 +1344,8 @@ tg9:    cmp #'-'            ; after <!: -- starts a comment
         lda #0
         sta dcnt
 @r:     rts
-@a:     cmp #'>'
-        beq @e
-        lda #8              ; <!DOCTYPE ...>
+@a:     lda #8              ; <!DOCTYPE ...>
         sta ts
-        rts
-@e:     lda #RS_TEXT
-        sta rst
         rts
 
 ; vstart: an attribute value starts: is it one that is kept? hcap: 1 the
@@ -1111,30 +1400,20 @@ vstart: lda #0
 
 ; attris: is the attribute name (aname, alen) the one at s_an+X (length,
 ; name)? Z set: yes. vis: the same for the value in vbuf
-attris: lda s_an,x
-        cmp alen
+vis:    lda vlen
+        ldy #vbuf - aname
+        bne isname
+attris: lda alen
+        ldy #0
+isname: cmp s_an,x
         bne @r
         sta tmp
-        ldy #0
 @c:     lda s_an+1,x
         cmp aname,y
         bne @r
         inx
         iny
-        cpy tmp
-        bne @c
-@r:     rts
-vis:    lda s_an,x
-        cmp vlen
-        bne @r
-        sta tmp
-        ldy #0
-@c:     lda s_an+1,x
-        cmp vbuf,y
-        bne @r
-        inx
-        iny
-        cpy tmp
+        dec tmp
         bne @c
 @r:     rts
 
@@ -1176,21 +1455,6 @@ tagend: lda #RS_TEXT
         sta rst
         setsp tagtab
         jsr lookup          ; A = the action, 0 = none
-        bcc @fnd
-        lda klen            ; h1 to h6
-        cmp #2
-        bne @no
-        lda key
-        cmp #'h'
-        bne @no
-        lda key+1
-        cmp #'1'
-        bcc @no
-        cmp #'7'
-        bcs @no
-        lda #A_BLK
-        bne @fnd
-@no:    lda #0
 @fnd:   ldx rawm
         beq @norm
         cmp #A_RAW          ; inside script or style only its end counts
@@ -1220,10 +1484,7 @@ tagend: lda #RS_TEXT
         jsr eline
 @li:    lda #'*'
         jsr putch
-        jsr flushword
-        lda #1
-        sta space
-        rts
+        jmp fwsp
 @n5:    cmp #A_TITLE
         bne @n6
         lda tclose
@@ -1251,9 +1512,7 @@ tagend: lda #RS_TEXT
         rts
 @n8:    cmp #A_IMG
         bne @n9
-        jsr flushword
-        lda #1
-        sta space
+        jsr fwsp
         ldx #0
 @im:    stx tmp
         lda s_image,x
@@ -1262,17 +1521,12 @@ tagend: lda #RS_TEXT
         inx
         cpx #7
         bne @im
-        jsr flushword
-        lda #1
-        sta space
-        rts
+        jmp fwsp
 @n9:    cmp #A_CELL
         bne @n10
         lda tclose
         bne @r2
-        jsr flushword
-        lda #1
-        sta space
+        jmp fwsp
 @r2:    rts
 @n10:   cmp #A_FORM
         bne @n11
@@ -1425,12 +1679,11 @@ addlink: lda nlinks
         sta ihi,x
         sta r0+1
         jsr lseek
-        setr0 hbuf          ; the href and its 0
-        ldx hl
+        ldx hl              ; the href and its 0
         inx
-        stx r1
-        lda #0
-        sta r1+1
+        lda #<hbuf
+        ldy #>hbuf
+        jsr setio
         lda lfd
         jsr SYS_WRITE
         bcs @err
@@ -1674,9 +1927,7 @@ emitc:  ldx intitle
         bcs @vis
         ldx pre
         bne @pre
-        jsr flushword       ; white space
-        lda #1
-        sta space
+        jmp fwsp            ; white space
 @r:     rts
 @pre:   cmp #10
         bne @p2
@@ -1714,6 +1965,12 @@ titlec: ldx tdone
         sta tbuf,x
         inc tlen
 @r:     rts
+
+; fwsp: the word goes on the line, a space comes before the next one
+fwsp:   jsr flushword
+        lda #1
+        sta space
+        rts
 
 ; putch: A = a character of a word
 putch:  ldx wlen
@@ -1888,12 +2145,30 @@ ensure_title: lda tdone
         sta lines
         rts
 
-; wr1: X bytes at A/Y -> stdout
-wr1:    sta r0
+; err: "lmb: ", the string at A/X and a newline -> stderr
+err:    pha
+        txa
+        pha
+        lda #<s_pre
+        ldx #>s_pre
+        jsr eprint
+        pla
+        tax
+        pla
+        jsr eprint
+        lda #10
+        jmp SYS_EPUTC
+
+; setio: r0 = A/Y, r1 = X. A = 0
+setio:  sta r0
         sty r0+1
         stx r1
         lda #0
         sta r1+1
+        rts
+
+; wr1: X bytes at A/Y -> stdout
+wr1:    jsr setio
         lda #1
         jmp SYS_WRITE
 
@@ -1917,11 +2192,10 @@ readlink: tax
         lda ihi-1,x
         sta r0+1
         jsr lseek
-        setr0 hbuf
-        lda #HREFMAX+1
-        sta r1
-        lda #0
-        sta r1+1
+        lda #<hbuf
+        ldy #>hbuf
+        ldx #HREFMAX+1
+        jsr setio
         lda lfd
         jsr SYS_READ
         bcs lerrj
@@ -2202,11 +2476,10 @@ bget:   jsr bseek
 @err:   jmp berr
 
 ; burl: r0/r1 = url, BAKREC bytes; A = the back file
-burl:   setr0 url
-        lda #BAKREC
-        sta r1
-        lda #0
-        sta r1+1
+burl:   lda #<url
+        ldy #>url
+        ldx #BAKREC
+        jsr setio
         lda bfd
         rts
 
@@ -2238,46 +2511,26 @@ bseek:  tax
 ; more; at the end of the page RETURN asks again
 prompt: lda #1             ; something is on screen: a page that
         sta loaded          ; fails from here goes back to the prompt
-        ldx #0
         lda atend
         beq @p2
-        ldy #0
-@e:     lda s_endp,y
-        beq @p2
-        sta obuf,x
-        inx
-        iny
-        bne @e
-@p2:    ldy #0
-@bq:    lda s_bq,y
-        beq @p3
-        sta obuf,x
-        inx
-        iny
-        bne @bq
-@p3:    lda atend
+        lda #<s_endp
+        ldx #>s_endp
+        jsr SYS_PRINT
+@p2:    lda #<s_bq
+        ldx #>s_bq
+        jsr SYS_PRINT
+        lda atend
         bne @p4
-        ldy #0
-@rt:    lda s_ret,y
-        beq @p4
-        sta obuf,x
-        inx
-        iny
-        bne @rt
-@p4:    lda #':'
-        sta obuf,x
-        inx
-        lda #' '
-        sta obuf,x
-        inx
-        lda #<obuf
-        ldy #>obuf
-        jsr wr1
-        setr0 cbuf          ; the answer: a line
-        lda #79
-        sta r1
-        lda #0
-        sta r1+1
+        lda #<s_ret
+        ldx #>s_ret
+        jsr SYS_PRINT
+@p4:    lda #<s_col
+        ldx #>s_col
+        jsr SYS_PRINT
+        lda #<cbuf          ; the answer: a line
+        ldy #>cbuf
+        ldx #79
+        jsr setio
         lda #0
         jsr SYS_READ
         bcs @q
@@ -2331,8 +2584,7 @@ prompt: lda #1             ; something is on screen: a page that
 @ok:    jmp follow
 @nol:   lda #<s_nolink
         ldx #>s_nolink
-        jsr eprint
-        jmp prompt
+        jmp eprm
 @let:   ldx cbuf+1,y
         bne @url
         jsr lower
@@ -2346,8 +2598,7 @@ prompt: lda #1             ; something is on screen: a page that
         jmp abort
 @nob:   lda #<s_noback
         ldx #>s_noback
-        jsr eprint
-        jmp prompt
+        jmp eprm
 @l2:    cmp #'h'
         bne @l3
         jsr pushcur
@@ -2401,7 +2652,7 @@ follow: pha
 @long:  jsr popurl
         lda #<s_badurl
         ldx #>s_badurl
-        jsr eprint
+eprm:   jsr err
         jmp prompt
 
 ; unmark: hbuf without its first byte (the mark of a field). X = its length
@@ -2421,11 +2672,10 @@ query:  jsr unmark
         lda #<s_search
         ldx #>s_search
         jsr SYS_PRINT
-        setr0 cbuf
-        lda #79
-        sta r1
-        lda #0
-        sta r1+1
+        lda #<cbuf
+        ldy #>cbuf
+        ldx #79
+        jsr setio
         jsr SYS_READ        ; A = 0: stdin
         bcs @no
         ldx r1
@@ -2610,6 +2860,7 @@ prline: pha
 ; ---------------------------------------------------------------------
 ; the line (as in fetch)
 
+.ifndef UCI
 ; rdat: read what waits on the line, at most BUFSZ bytes, into ibuf.
 ; C clear: A = the count (0: nothing more, ever); C set: A = the error
 rdat:   setr0 ibuf
@@ -2630,6 +2881,8 @@ drain:  jsr rdat
         bne drain
 @r:     rts
 
+.endif
+
 ; nap: STEP jiffies
 nap:    lda #STEP
         ldx #0
@@ -2648,14 +2901,24 @@ tick:   lda tmolo
         rts
 
 ; putp: X bytes at A/Y -> the line
-putp:   sta r0
-        sty r0+1
-        stx r1
-        lda #0
-        sta r1+1
+putp:   jsr setio
+.ifdef UCI
+        jmp uci_write
+.else
         lda fd
         jmp SYS_WRITE
+.endif
 
+.ifdef UCI
+; hangif: if connected, close the connection (it gives UCI back)
+hangif: lda conn
+        beq @r
+        lda #0
+        sta conn
+        jmp uci_close
+@r:     rts
+
+.else
 ; hangif: if connected, end the call. The server may have hung up while
 ; RTS held the line (lmb waiting at a prompt): the rest of the page, the
 ; carrier going (cmask) and NO CARRIER are still held (VICE handles IP232
@@ -2783,8 +3046,11 @@ guard:  lda #GUARD
         ldx #0
         jmp SYS_SLEEP
 
+.endif
+
 ; ---------------------------------------------------------------------
 .segment "RODATA"
+s_pre:  .byte "lmb: ", 0
 s_dev:  .byte "/dev/ttyS0", 0
 s_tmpl: .byte "/tmp/lmb"
 s_lnk:  .byte ".lnk", 0
@@ -2799,9 +3065,13 @@ s_end_n = * - s_end
 s_dial: .byte "ATDT", $22
 s_80:   .byte ":80", $22, 13
 s_443:  .byte ":443", $22, 13
+s_80n:  .byte ":80"
+s_80c:  .byte 13
 s_q:    .byte $22, 13
 s_http: .byte "http"
 s_css:  .byte "://"
+s_https: .byte "https://"
+s_proxy: .byte "/etc/proxy", 0
 s_loc:  .byte "location:"
 s_image: .byte "[IMAGE]"
 s_esc:  .byte "+++"
@@ -2812,17 +3082,27 @@ s_rvoff_n = * - s_rvoff
 s_endp: .byte "[End] ", 0
 s_bq:   .byte "#, url, Back, Quit", 0
 s_ret:  .byte ", <RETURN>", 0
+s_col:  .byte ": ", 0
 s_refs: .byte "References:", 10, 0
 s_help: .byte "# url B)ack H)ome L)ist T)op Q)uit", 10, 0
-s_usage: .byte "usage: lmb [http[s]://]<address>[/page]", 10, 0
-s_nomodem: .byte "lmb: no modem on /dev/ttyS0", 10, 0
-s_line: .byte "lmb: the line failed", 10, 0
-s_nocon: .byte "lmb: connection failed", 10, 0
-s_notime: .byte "lmb: timed out", 10, 0
-s_badurl: .byte "lmb: bad address", 10, 0
-s_redir: .byte "lmb: too many redirects", 10, 0
-s_nolink: .byte "lmb: no such link", 10, 0
-s_noback: .byte "lmb: no page to go back to", 10, 0
+s_usage: .byte "usage: lmb [-p] [http[s]://]host[/page]", 10, 0
+s_nomodem: .byte "no modem on /dev/ttyS0", 0
+s_line: .byte "the line failed", 0
+.ifdef UCI
+s_notls: .byte "no https over UCI (use -p)", 0
+s_ucioff: .byte "UCI disabled: turn on the Ultimate's command interface", 0
+.else
+s_notls: .byte "https needs a TLS modem (or -p)", 0
+.endif
+s_nocon: .byte "connection failed", 0
+s_nopfile: .byte "no proxy: set it in /etc/proxy", 0
+s_badproxy: .byte "bad address in /etc/proxy", 0
+s_noproxy: .byte "the proxy doesn't answer", 0
+s_notime: .byte "timed out", 0
+s_badurl: .byte "bad address", 0
+s_redir: .byte "too many redirects", 0
+s_nolink: .byte "no such link", 0
+s_noback: .byte "no page to go back to", 0
 s_search: .byte "Search: ", 0
 
 ; attribute names and values: length, name
@@ -2860,24 +3140,25 @@ url:    .res MAXURL+1   ; the page being shown
 hbuf:   .res MAXURL+2   ; an href
 bhost:  .res MAXHOST
 bpath:  .res MAXURL+1
+phost:  .res MAXHOST+1  ; the proxy, host:port
 ibuf:   .res BUFSZ
-cmd:    .res MAXHOST+11
+.ifdef UCI
+ubuf:   .res UBUF
+uport:  .res 2
+.endif
 lbuf:   .res LW+2       ; the line being filled
 wbuf:   .res LW         ; the word being filled
 tbuf:   .res 40         ; the title
-obuf:   .res 48         ; a prompt or a list line
+obuf:   .res 48         ; a list line
+cmd:                    ; and the dial command (MAXHOST+11)
 cbuf:   .res 80         ; a command
 ilo:    .res MAXLINK    ; link offsets in the file
 ihi:    .res MAXLINK
 key:    .res 10         ; a tag name or an entity
 aname:  .res 7          ; an attribute name
-fbuf:   .res FACTMAX    ; a form's action
 vbuf:   .res 8          ; a method or type value
+fbuf:   .res FACTMAX    ; a form's action
 flen:   .res 1
-fovf:   .res 1          ; the action was too long
-fhas:   .res 1          ; the form had an action
-vlen:   .res 1
-inform: .res 1          ; in a get form, no field yet
 isf:    .res 1          ; the listed link is a field
 n_lnk:  .res 16
 n_bak:  .res 16
@@ -2890,35 +3171,16 @@ loaded: .res 1          ; a page was shown
 savesp: .res 1
 xcode:  .res 1
 hops:   .res 1          ; redirects followed
+six:    .res 1          ; not 0: a WiFi SIXFOUR or an Ultimate
 bsec:   .res 1          ; the page: https
 hlen:   .res 1
+phlen:  .res 1          ; 0: no proxy
 plen:   .res 1
 ssec:   .res 1          ; scheme's answer
 btop:   .res 1
 bcnt:   .res 1
-nlinks: .res 1
-inlink: .res 1          ; the number of the open <a>
-lflo:   .res 1          ; bytes in the link file
-lfhi:   .res 1
-llen:   .res 1
-wlen:   .res 1
-space:  .res 1          ; a space before the next word
 blank:  .res 1          ; the last line was empty
-pre:    .res 1
-rawm:   .res 1          ; inside script or style
-intitle: .res 1
-tlen:   .res 1
-tdone:  .res 1          ; the title bar is shown
-lines:  .res 1          ; lines on this screenful
-atend:  .res 1
-rst:    .res 1          ; renderer state
-ts:     .res 1          ; tag state
-tclose: .res 1          ; </...>
-klen:   .res 1
-alen:   .res 1
 quote:  .res 1
-hcap:   .res 1          ; this value is the href
-hhas:   .res 1          ; the tag has an href
 hl:     .res 1
 hovf:   .res 1
 bangn:  .res 1
@@ -2927,13 +3189,6 @@ ch:     .res 1
 ei:     .res 1
 val:    .res 1
 big:    .res 1
-hstate: .res 1          ; 0 headers, 1 body
-hcol:   .res 1
-hline:  .res 1
-hsp:    .res 1
-hstat:  .res 1          ; the first digit of the status
-locl:   .res 1
-m:      .res 1          ; bytes of "NO CARRIER" matched
 wm:     .res 1          ; same, while waiting for the end of a call
 cidle:  .res 1          ; TTY_ST before dialing (no call)
 cmask:  .res 1          ; the carrier bit: DCD_MASK or DSR_MASK (1 = off)
@@ -2950,6 +3205,33 @@ li:     .res 1
 pst:    .res 1          ; where the path of url starts
 ni:     .res 1
 no:     .res 1
-tmp:    .res 1
-tmp2:   .res 1
 tmp3:   .res 1
+zpg:                    ; cleared for each page (reload)
+lflo:   .res 1          ; bytes in the link file
+lfhi:   .res 1
+inlink: .res 1          ; the number of the open <a>
+inform: .res 1          ; in a get form, no field yet
+wlen:   .res 1
+pre:    .res 1
+rawm:   .res 1          ; inside script or style
+intitle: .res 1
+tlen:   .res 1
+tdone:  .res 1          ; the title bar is shown
+lines:  .res 1          ; lines on this screenful
+m:      .res 1          ; bytes of "NO CARRIER" matched
+hstate: .res 1          ; 0 headers, 1 body
+hcol:   .res 1
+hline:  .res 1
+hsp:    .res 1
+hstat:  .res 1          ; the first digit of the status
+locl:   .res 1
+atend:  .res 1
+ZPGN = * - zpg
+ztg:                    ; cleared for each tag (tagstart)
+alen:   .res 1
+hhas:   .res 1          ; the tag has an href
+hcap:   .res 1          ; this value is the href
+fhas:   .res 1          ; the form had an action
+fovf:   .res 1          ; the action was too long
+vlen:   .res 1
+ZTGN = * - ztg
