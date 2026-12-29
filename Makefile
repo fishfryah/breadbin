@@ -1,5 +1,6 @@
 # Breadbin build
 BUILD   := build
+OPT     := opt
 KSRC    := $(wildcard src/kernel/*.s)
 KOBJ    := $(patsubst src/kernel/%.s,$(BUILD)/k/%.o,$(KSRC))
 PROGS   := $(patsubst src/bin/%.s,%,$(wildcard src/bin/*.s))
@@ -89,10 +90,19 @@ $(BUILD)/root/bin/%: $(BUILD)/p/%.o $(LIBOBJ) src/prog.cfg tools/cx.py
 $(BUILD)/breadbin.d64: $(BUILD)/breadbin.prg $(CX) $(ROOTSRC) tools/mkimage.py
 	@mkdir -p $(BUILD)/root
 	cp -R rootfs/. $(BUILD)/root/
+	# /opt BEGIN
+	mv $(BUILD)/root/bin/vi $(BUILD)/root/bin/forth $(OPT)
+	rm -rf $(BUILD)/root/$(OPT)
+	# /opt END
 	python3 tools/mkimage.py build $@ --boot $(BUILD)/breadbin.prg --root $(BUILD)/root --dev console:1 --dev null:0 --dev ttyS0:2 --dev tty:3
 
 # the same system on a 1581 disk (3200 blocks; e.g. for an Ultimate)
 $(BUILD)/breadbin.d81: $(BUILD)/breadbin.d64
+	python3 tools/mkimage.py build $@ --boot $(BUILD)/breadbin.prg --root $(BUILD)/root --dev console:1 --dev null:0 --dev ttyS0:2 --dev tty:3
+
+	# D81 with OPT (forth and vi)
+	@mkdir -p $(BUILD)/root/$(OPT)
+	cp $(OPT)/* $(BUILD)/root/$(OPT)
 	python3 tools/mkimage.py build $@ --boot $(BUILD)/breadbin.prg --root $(BUILD)/root --dev console:1 --dev null:0 --dev ttyS0:2 --dev tty:3
 
 # the UP9600 system: the same root (built with breadbin.d64), its own kernel
@@ -223,6 +233,11 @@ run-d81: $(BUILD)/breadbin.d81
 	x64sc -drive8type 1581 -autostart $(BUILD)/breadbin.d81
 
 # LOCAL
+#bld-vi: 
+#	python3 tools/mkimage.py build build/breadbin.d81 \
+#	  --boot build/breadbin.prg \
+#	  --root build/root \
+#	  --dev console:1 --dev null:0 --dev ttyS0:2 --dev tty:3
 run-forth: $(BUILD)/breadbin.d81
 	x64sc -drive8type 1581 -autostart $(BUILD)/breadbin.d81 -reu -reusize 512 
 # with an emulated SwiftLink: VICE connects its serial line to 127.0.0.1:25232,
