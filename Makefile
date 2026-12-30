@@ -1,5 +1,6 @@
 # Breadbin build
 BUILD   := build
+# vi and forth and other optional files moved to "opt" and added later to d81 image, see "opt" below
 OPT     := opt
 KSRC    := $(wildcard src/kernel/*.s)
 KOBJ    := $(patsubst src/kernel/%.s,$(BUILD)/k/%.o,$(KSRC))
@@ -90,19 +91,10 @@ $(BUILD)/root/bin/%: $(BUILD)/p/%.o $(LIBOBJ) src/prog.cfg tools/cx.py
 $(BUILD)/breadbin.d64: $(BUILD)/breadbin.prg $(CX) $(ROOTSRC) tools/mkimage.py
 	@mkdir -p $(BUILD)/root
 	cp -R rootfs/. $(BUILD)/root/
-	# /opt BEGIN
-	mv $(BUILD)/root/bin/vi $(BUILD)/root/bin/forth $(OPT)
-	rm -rf $(BUILD)/root/$(OPT)
-	# /opt END
 	python3 tools/mkimage.py build $@ --boot $(BUILD)/breadbin.prg --root $(BUILD)/root --dev console:1 --dev null:0 --dev ttyS0:2 --dev tty:3
 
 # the same system on a 1581 disk (3200 blocks; e.g. for an Ultimate)
 $(BUILD)/breadbin.d81: $(BUILD)/breadbin.d64
-	python3 tools/mkimage.py build $@ --boot $(BUILD)/breadbin.prg --root $(BUILD)/root --dev console:1 --dev null:0 --dev ttyS0:2 --dev tty:3
-
-	# D81 with OPT (forth and vi)
-	@mkdir -p $(BUILD)/root/$(OPT)
-	cp $(OPT)/* $(BUILD)/root/$(OPT)
 	python3 tools/mkimage.py build $@ --boot $(BUILD)/breadbin.prg --root $(BUILD)/root --dev console:1 --dev null:0 --dev ttyS0:2 --dev tty:3
 
 # the UP9600 system: the same root (built with breadbin.d64), its own kernel
@@ -126,6 +118,29 @@ $(BUILD)/breadbin-u64.d64: $(BUILD)/breadbin-u64.prg $(BUILD)/breadbin.d64 $(UCX
 
 $(BUILD)/breadbin-u64.d81: $(BUILD)/breadbin-u64.d64
 	python3 tools/mkimage.py build $@ --boot $(BUILD)/breadbin-u64.prg --root $(BUILD)/root-u64 --dev console:1 --dev null:0 --dev ttyS0:2 --dev tty:3
+
+# the U64 system: the root of breadbin.d64 with the UCI programs over it and /opt
+opt: $(BUILD)/breadbin-opt.d64 $(BUILD)/breadbin-opt.d81
+
+$(BUILD)/breadbin-opt.d64: $(BUILD)/breadbin-u64.prg $(BUILD)/breadbin.d64 $(UCX)
+	rm -rf $(BUILD)/root-u64
+	mkdir -p $(BUILD)/root-u64
+	cp -R $(BUILD)/root/. $(BUILD)/root-u64/
+	cp $(UCX) $(BUILD)/root-u64/bin/
+	python3 tools/mkimage.py build $@ --boot $(BUILD)/breadbin-u64.prg --root $(BUILD)/root-u64 --dev console:1 --dev null:0 --dev ttyS0:2 --dev tty:3
+
+$(BUILD)/breadbin-opt.d81: $(BUILD)/breadbin-u64.d64
+	# D81 with OPT (forth and vi)
+	@mkdir -p $(BUILD)/root-u64/$(OPT)
+	cp $(OPT)/* $(BUILD)/root-u64/$(OPT)
+	mv $(BUILD)/root-u64/$(OPT)/vi $(BUILD)/root-u64/bin
+	mv $(BUILD)/root-u64/$(OPT)/forth $(BUILD)/root-u64/bin
+	python3 tools/mkimage.py build $@ --boot $(BUILD)/breadbin-u64.prg --root $(BUILD)/root-u64 --dev console:1 --dev null:0 --dev ttyS0:2 --dev tty:3
+	rm -rf $(BUILD)/root-u64/$(OPT)
+	rm -f $(BUILD)/root-u64/bin/vi
+	rm -f $(BUILD)/root-u64/bin/forth
+	rm -f $(BUILD)/root/bin/vi
+	rm -f $(BUILD)/root/bin/forth
 
 # test image: the system plus the helper programs in tests/progs, as /test/*
 TPROGS  := $(patsubst tests/progs/%.s,%,$(wildcard tests/progs/*.s))
@@ -232,19 +247,19 @@ run-up9600: up9600
 run-d81: $(BUILD)/breadbin.d81
 	x64sc -drive8type 1581 -autostart $(BUILD)/breadbin.d81
 
-# LOCAL
-#bld-vi: 
-#	python3 tools/mkimage.py build build/breadbin.d81 \
-#	  --boot build/breadbin.prg \
-#	  --root build/root \
-#	  --dev console:1 --dev null:0 --dev ttyS0:2 --dev tty:3
-run-forth: $(BUILD)/breadbin.d81
-	x64sc -drive8type 1581 -autostart $(BUILD)/breadbin.d81 -reu -reusize 512 
-# with an emulated SwiftLink: VICE connects its serial line to 127.0.0.1:25232,
-# so start a listener first: socat -,raw,echo=0 tcp-listen:25232
-run-tforth: $(BUILD)/breadbin.d81
-	x64sc -drive8type 1581 -autostart $(BUILD)/breadbin.d81 -reu -reusize 512 \
-		-acia1 -acia1base 0xde00 -acia1irq 1 -acia1mode 1 -myaciadev 0 -rsdev1 127.0.0.1:25232 -rsdev1baud 9600
+#!# # LOCAL
+#!# #bld-vi: 
+#!# #	python3 tools/mkimage.py build build/breadbin.d81 \
+#!# #	  --boot build/breadbin.prg \
+#!# #	  --root build/root \
+#!# #	  --dev console:1 --dev null:0 --dev ttyS0:2 --dev tty:3
+#!# run-forth: $(BUILD)/breadbin.d81
+#!# 	x64sc -drive8type 1581 -autostart $(BUILD)/breadbin.d81 -reu -reusize 512 
+#!# # with an emulated SwiftLink: VICE connects its serial line to 127.0.0.1:25232,
+#!# # so start a listener first: socat -,raw,echo=0 tcp-listen:25232
+#!# run-tforth: $(BUILD)/breadbin.d81
+#!# 	x64sc -drive8type 1581 -autostart $(BUILD)/breadbin.d81 -reu -reusize 512 \
+#!# 		-acia1 -acia1base 0xde00 -acia1irq 1 -acia1mode 1 -myaciadev 0 -rsdev1 127.0.0.1:25232 -rsdev1baud 9600
 
 clean:
 	rm -rf $(BUILD)
